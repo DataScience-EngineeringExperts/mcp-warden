@@ -54,10 +54,11 @@ implementations (Python reference, zero-dependency TypeScript) prove it in CI.
 | [`scripts/qualify_normalizer.sh`](scripts/qualify_normalizer.sh) | Actual-image qualification with independent builder QA claims |
 | [`.github/workflows/normalization.yml`](.github/workflows/normalization.yml) | Dedicated Python 3.12 Linux parser/sandbox/every-ingress/fuzz qualification |
 
-## Offline deployment identity (DSE-722)
+## Deployment identity (DSE-722)
 
 | Artifact | Purpose |
 |---|---|
+| [Linux stdio zipapp measurement](docs/ARTIFACT_TRUST.md#measure-a-linux-stdio-zipapp-at-launch) | Protected archive pin, fresh launch measurement, process environment and host assumptions |
 | [Deployment observation workflow](docs/ARTIFACT_TRUST.md#offline-deployment-identity-comparison) | Signed observation format, evidence custody, digest formulas, and CLI exit codes |
 | [`src/mcp_warden/bundle_identity.py`](src/mcp_warden/bundle_identity.py) | Strict package and deployment records and signature-gated comparison |
 | [`src/mcp_warden/bundle_identity_lock.py`](src/mcp_warden/bundle_identity_lock.py) | Declared capability projection from v4 lock entries |

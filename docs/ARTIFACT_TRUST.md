@@ -211,6 +211,20 @@ A match describes the two supplied records, so comparing the same signed
 observation twice can return a match. Live collection, production measurement,
 observation freshness, human approval, and revocation require separate integration.
 
+## Measure a Linux stdio zipapp at launch
+
+Use this profile for a self-contained Python MCP server whose application code and pure-Python dependencies ship in one zipapp. The supervisor supplies an approved SHA-256 digest for the exact archive. For a deployment observation whose package artifact is this zipapp, use the verified reference's `package.artifact_digest`. A wheel digest identifies different bytes. Protect the pin and guard invocation independently of the candidate archive.
+
+```bash
+mcp-warden guard --stdio-zipapp-sha256 "$APPROVED_ARCHIVE_SHA256" -- /srv/mcp/server.pyz
+```
+
+Supply a lowercase `sha256:` digest with 64 hex digits and one absolute archive path. The maximum archive size is 32 MiB and the archive must contain a top-level `__main__.py`. Each invocation opens the file, copies the bytes into a fresh Linux memfd, seals it against changes, and hashes the sealed bytes. A match starts the host Python interpreter on that same snapshot. Replacing or editing the source path after measurement cannot change the running archive. A subsequent launch measures the file again.
+
+The child starts in `/` with an empty supplied environment, isolated Python mode, site initialization disabled, and bytecode writes disabled. The profile accepts zero server arguments. The host owns the kernel, procfs, guard, interpreter and standard library. Approved application code still runs with the operating-system permissions of the guard account. Qualify the application as self-contained before approving its digest. A server that loads code, data or configuration from elsewhere needs those inputs verified separately.
+
+Archive drift produces `ZIPAPP-DRIFT` and guard exit 2 before starting a child. A malformed profile, unavailable source or failed measurement also refuses launch. The pin covers the archive and its vendored dependencies. Independent verification of the publisher, SBOM, host runtime, remote deployment and existing capability leases remains with their respective controls.
+
 ## SDK activation
 
 ```python
