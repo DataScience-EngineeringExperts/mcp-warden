@@ -183,6 +183,81 @@ def test_supervised_incident_enriches_only_service_enrollment(store):
             )
 
 
+def test_historical_supervised_incident_keeps_its_original_admission_semantics(store):
+    from mcp_warden.cli_evidence import _validate_audit
+
+    access = _SupervisedAccess()
+    with LocalEvidenceVault(store, retention_seconds=10) as vault:
+        # Persist the version 1 record written by the attribution-only release.
+        vault._capture(access, "fixture", "tool-result", b"{}", action="supervised-incident",
+                       authorization_action="incident")
+    with LocalEvidenceVault(store, retention_seconds=10) as vault:
+        audit = _dispatch(vault, access, "audit", purpose="test-review", after=0)
+        _validate_audit(audit, tenant="fixture", category="tool-result")
+        assert "quarantine_ref" not in audit["receipts"][0]["event"]
+        assert _dispatch(vault, access, "quarantine-ready", tool_uid=access.peer_uid + 1,
+                         artifact_digest="sha256:" + "a" * 64, launch_id="a" * 32)["ticket"]
+
+
+def test_quarantine_survives_disposition_restart_and_digest_rotation(store):
+    from dataclasses import replace
+
+    access = _SupervisedAccess()
+    original = access.access._deployments[("fixture", access.peer_uid)]
+    scope = dict(tool_uid=original.tool_uid, artifact_digest=original.artifact_digest, launch_id="a" * 32)
+    with LocalEvidenceVault(store, retention_seconds=10) as vault:
+        ticket = _dispatch(vault, access, "quarantine-ready", **scope)["ticket"]
+        incident = _dispatch(vault, access, "supervised-incident", **scope, ticket=ticket,
+                             content=encode_payload(b'{"result":{},"finding_codes":[]}'))
+        for action in ("supervised-ready", "quarantine-ready"):
+            with pytest.raises(EvidenceKeyServiceError):
+                _dispatch(vault, access, action, **{**scope, "launch_id": "b" * 32})
+        access.clock += 11
+        _dispatch(vault, access, "delete", purpose="test-delete", object_id=incident["object_id"])
+
+    with LocalEvidenceVault(store, retention_seconds=10) as vault:
+        digest = "sha256:" + "c" * 64
+        replacement = replace(original, artifact_digest=digest)
+        access.access._deployments[("fixture", access.peer_uid)] = replacement
+        with pytest.raises(EvidenceKeyServiceError):
+            _dispatch(vault, access, "quarantine-ready", **{**scope, "artifact_digest": digest})
+        access.access._deployments[("different", access.peer_uid)] = replace(original, tenant="different")
+        assert _dispatch(vault, access, "quarantine-ready", tenant="different", **scope)["ticket"]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_supervised_quarantine_recovers_with_its_incident(store, monkeypatch, committed):
+    access = _SupervisedAccess()
+    scope = dict(tool_uid=access.peer_uid + 1, artifact_digest="sha256:" + "a" * 64, launch_id="1" * 32)
+    write_floor = evidence_vault.write_floor
+
+    def interrupted_floor(path, head, pending=None):
+        if pending is None and committed:
+            raise OSError("interrupted after SQLite commit")
+        write_floor(path, head, pending)
+        if pending is not None and not committed:
+            raise OSError("interrupted before SQLite commit")
+
+    with LocalEvidenceVault(store, retention_seconds=10) as vault:
+        ticket = _dispatch(vault, access, "quarantine-ready", **scope)["ticket"]
+        with monkeypatch.context() as patch:
+            patch.setattr(evidence_vault, "write_floor", interrupted_floor)
+            with pytest.raises(EvidenceKeyServiceError):
+                _dispatch(vault, access, "supervised-incident", **scope, ticket=ticket,
+                          content=encode_payload(b'{"result":{},"finding_codes":[]}'))
+        with pytest.raises(EvidenceKeyServiceError):
+            _dispatch(vault, access, "quarantine-ready", **scope)
+
+    with LocalEvidenceVault(store, retention_seconds=10) as vault:
+        rows = _dispatch(vault, access, "audit", after=0, purpose="test-review")["receipts"]
+        assert len(rows) == int(committed)
+        if committed:
+            with pytest.raises(EvidenceKeyServiceError):
+                _dispatch(vault, access, "quarantine-ready", **scope)
+        else:
+            assert _dispatch(vault, access, "quarantine-ready", **scope)["ticket"]
+
+
 @pytest.mark.parametrize("after_db_commit", [False, True])
 @pytest.mark.parametrize("action", ["capture", "incident"])
 def test_floor_recovers_interrupted_commit_without_acknowledgement(store, monkeypatch, after_db_commit, action):

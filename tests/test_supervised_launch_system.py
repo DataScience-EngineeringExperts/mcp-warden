@@ -206,34 +206,9 @@ def test_supervised_launch_binds_identical_archive_to_separate_deployments():
             phrases = fixture / "phrases.txt"
             phrases.write_text(MARKER + "\n")
             phrases.chmod(0o644)
-            wrong_enrollment = _supervised_guard(
-                BLUE_RECORDER,
-                GREEN_TOOL,
-                fixture,
-                "guard",
-                "--quiet",
-                "--supervised-launch",
-                "--contain-incidents",
-                "--stdio-zipapp-sha256",
-                digest,
-                "--evidence-socket",
-                socket,
-                "--evidence-service-uid",
-                DAEMON,
-                "--evidence-tenant",
-                "synthetic",
-                "--inject-phrases",
-                phrases,
-                "--block-inject-phrase-only",
-                phrases,
-                "--",
-                archive,
-            )
-            wrong_output, wrong_error = wrong_enrollment.communicate(timeout=15)
-            assert wrong_enrollment.returncode == 2
-            assert not wrong_output and b"EVD-CHILD" in wrong_error
-            for deployment, recorder, tool in (("blue", BLUE_RECORDER, BLUE_TOOL), ("green", GREEN_RECORDER, GREEN_TOOL)):
-                guard = _supervised_guard(
+
+            def launch(recorder, tool):
+                return _supervised_guard(
                     recorder,
                     tool,
                     fixture,
@@ -256,6 +231,13 @@ def test_supervised_launch_binds_identical_archive_to_separate_deployments():
                     "--",
                     archive,
                 )
+
+            wrong_enrollment = launch(BLUE_RECORDER, GREEN_TOOL)
+            wrong_output, wrong_error = wrong_enrollment.communicate(timeout=15)
+            assert wrong_enrollment.returncode == 2
+            assert not wrong_output and b"EVD-CHILD" in wrong_error
+            for deployment, recorder, tool in (("blue", BLUE_RECORDER, BLUE_TOOL), ("green", GREEN_RECORDER, GREEN_TOOL)):
+                guard = launch(recorder, tool)
                 guards.append((deployment, recorder, tool, guard))
             for _, _, tool, guard in guards:
                 _request(guard, 1)
@@ -284,29 +266,13 @@ def test_supervised_launch_binds_identical_archive_to_separate_deployments():
             assert MARKER.encode() not in response
             assert green[3].stderr.read() == b'{"event":"protected_session_terminated"}\n'
 
-            fresh_green = _supervised_guard(
-                GREEN_RECORDER,
-                GREEN_TOOL,
-                fixture,
-                "guard",
-                "--quiet",
-                "--supervised-launch",
-                "--contain-incidents",
-                "--stdio-zipapp-sha256",
-                digest,
-                "--evidence-socket",
-                socket,
-                "--evidence-service-uid",
-                DAEMON,
-                "--evidence-tenant",
-                "synthetic",
-                "--inject-phrases",
-                phrases,
-                "--block-inject-phrase-only",
-                phrases,
-                "--",
-                archive,
-            )
+            quarantined = launch(BLUE_RECORDER, BLUE_TOOL)
+            denied_output, denied_error = quarantined.communicate(timeout=15)
+            assert quarantined.returncode == 2 and not denied_output
+            assert b"EVD-CHILD" in denied_error
+            assert digest.encode() not in denied_error and b"blue-fixture" not in denied_error
+
+            fresh_green = launch(GREEN_RECORDER, GREEN_TOOL)
             guards.append(("green", GREEN_RECORDER, GREEN_TOOL, fresh_green))
             _request(fresh_green, 2)
             assert fresh_green.wait(timeout=15) == 3
@@ -343,7 +309,7 @@ def test_supervised_launch_binds_identical_archive_to_separate_deployments():
             assert exports_by_deployment["blue"]["deployment_binding"]["launch_id"] != exports_by_deployment["green"]["deployment_binding"]["launch_id"]
             with zipfile.ZipFile(archive, "a") as changed:
                 changed.writestr("changed.txt", "drift")
-            stale = _supervised_guard(BLUE_RECORDER, BLUE_TOOL, fixture, "guard", "--quiet", "--supervised-launch", "--contain-incidents", "--stdio-zipapp-sha256", digest, "--evidence-socket", socket, "--evidence-service-uid", DAEMON, "--evidence-tenant", "synthetic", "--inject-phrases", phrases, "--block-inject-phrase-only", phrases, "--", archive)
+            stale = launch(BLUE_RECORDER, BLUE_TOOL)
             _, stale_error = stale.communicate(timeout=15)
             assert stale.returncode == 2 and b"ZIPAPP-DRIFT" in stale_error
         finally:
