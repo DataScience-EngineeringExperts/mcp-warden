@@ -8,6 +8,7 @@ import socket
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from mcp_warden.evidence_key_service import (
     LocalKeyAccess,
     LocalKeyService,
     LocalServiceClient,
+    _load_deployments,
     _load_keyring,
     _load_policy,
     _receive,
@@ -83,6 +85,60 @@ def test_incident_policy_requires_result_capture_and_a_separate_reviewer(tmp_pat
             _load_policy(policy)
     _write_config(policy, {"grants": [capture, incident, reviewer, report]})
     assert len(_load_policy(policy)) == 4
+
+
+def test_supervised_deployments_require_an_enrolled_incident_recorder(tmp_path: Path) -> None:
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    policy = _policy_config(private)
+    capture, reviewer = json.loads(policy.read_text())["grants"]
+    incident = {**capture, "action": "incident"}
+    _write_config(policy, {"grants": [capture, incident, reviewer]})
+    grants = _load_policy(policy)
+    deployment = {
+        "tenant": "acme",
+        "deployment_id": "blue",
+        "recorder_uid": _RECORDER_UID,
+        "tool_uid": _RECORDER_UID - 3,
+        "artifact_digest": "sha256:" + "a" * 64,
+    }
+    manifest = _write_config(private / "deployments.json", {"deployments": [deployment]})
+    bindings = _load_deployments(manifest, grants)
+    access = LocalKeyAccess(
+        _RECORDER_UID, grants, _load_keyring(_key_config(private)), bindings, b"x" * 32, 123,
+    )
+    ticket = access.supervised_ticket(
+        tenant="acme", tool_uid=deployment["tool_uid"], artifact_digest=deployment["artifact_digest"],
+        launch_id="1" * 32,
+    )
+    assert len(ticket) == 64
+    with pytest.raises(EvidenceKeyServiceError):
+        replace(access, peer_pid=0).supervised_ticket(
+            tenant="acme", tool_uid=deployment["tool_uid"], artifact_digest=deployment["artifact_digest"],
+            launch_id="1" * 32,
+        )
+    with pytest.raises(EvidenceKeyServiceError):
+        access.supervised_ticket(
+            tenant="acme", tool_uid=_RECORDER_UID - 2,
+            artifact_digest=deployment["artifact_digest"], launch_id="1" * 32,
+        )
+    assert access.supervised_ticket(
+        tenant="acme", tool_uid=deployment["tool_uid"], artifact_digest=deployment["artifact_digest"],
+        launch_id="2" * 32,
+    ) != ticket
+    _write_config(manifest, {"deployments": [{**deployment, "tool_uid": _RECORDER_UID}]})
+    with pytest.raises(EvidenceKeyServiceError):
+        _load_deployments(manifest, grants)
+    second = {**deployment, "tenant": "other", "deployment_id": "green", "tool_uid": _RECORDER_UID - 2}
+    _write_config(manifest, {"deployments": [deployment, second]})
+    with pytest.raises(EvidenceKeyServiceError):
+        _load_deployments(manifest, grants)
+    _write_config(
+        policy,
+        {"grants": [capture, incident, reviewer, {**capture, "tenant": "other"}]},
+    )
+    with pytest.raises(EvidenceKeyServiceError):
+        _load_deployments(manifest, _load_policy(policy))
 
 
 def test_key_rotation_and_context_authentication(tmp_path: Path) -> None:

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import socket
 import stat
 import struct
@@ -40,6 +43,7 @@ _ROLES = {
     "delete": "custodian",
 }
 _CAPTURE_PURPOSE = "evidence-capture"
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _CIPHERTEXT_VERSION = b"\x01"
 _NONCE_BYTES = 12
 _TAG_BYTES = 16
@@ -203,6 +207,15 @@ class _Grant:
     purpose: str
 
 
+@dataclass(frozen=True, slots=True)
+class _Deployment:
+    tenant: str
+    deployment_id: str
+    recorder_uid: int
+    tool_uid: int
+    artifact_digest: str
+
+
 def _load_policy(path: Path) -> frozenset[_Grant]:
     config = _read_config(path)
     rows = config.get("grants")
@@ -251,6 +264,68 @@ def _load_policy(path: Path) -> frozenset[_Grant]:
     return frozenset(grants)
 
 
+def _load_deployments(path: Path | None, grants: frozenset[_Grant]) -> dict[tuple[str, int], _Deployment]:
+    """Load service-owned recorder-to-deployment bindings for supervised launches."""
+    if path is None:
+        return {}
+    config = _read_config(path)
+    rows = config.get("deployments")
+    if set(config) != {"version", "deployments"} or type(rows) is not list or not rows:
+        raise EvidenceKeyServiceError("invalid supervised deployment manifest")
+    deployments: dict[tuple[str, int], _Deployment] = {}
+    recorder_uids: set[int] = set()
+    tool_uids: set[int] = set()
+    deployment_ids: set[tuple[str, str]] = set()
+    for row in rows:
+        if type(row) is not dict or set(row) != {
+            "tenant", "deployment_id", "recorder_uid", "tool_uid", "artifact_digest",
+        }:
+            raise EvidenceKeyServiceError("invalid supervised deployment")
+        deployment = _Deployment(
+            tenant=_label(row["tenant"]),
+            deployment_id=_label(row["deployment_id"]),
+            recorder_uid=_uid(row["recorder_uid"]),
+            tool_uid=_uid(row["tool_uid"]),
+            artifact_digest=row["artifact_digest"],
+        )
+        if (
+            type(deployment.artifact_digest) is not str
+            or _DIGEST.fullmatch(deployment.artifact_digest) is None
+            or deployment.recorder_uid in {0, os.geteuid()}
+            or deployment.tool_uid in {0, os.geteuid(), deployment.recorder_uid}
+        ):
+            raise EvidenceKeyServiceError("invalid supervised deployment")
+        identity = (deployment.tenant, deployment.recorder_uid)
+        deployment_id = (deployment.tenant, deployment.deployment_id)
+        if (
+            identity in deployments
+            or deployment.recorder_uid in recorder_uids
+            or deployment.tool_uid in tool_uids
+            or deployment.recorder_uid in tool_uids
+            or deployment.tool_uid in recorder_uids
+            or deployment_id in deployment_ids
+        ):
+            raise EvidenceKeyServiceError("duplicate supervised deployment identity")
+        required = _Grant(
+            deployment.recorder_uid, deployment.tenant, "tool-result", "incident", "recorder",
+            _CAPTURE_PURPOSE,
+        )
+        if required not in grants:
+            raise EvidenceKeyServiceError("supervised deployment requires an incident recorder")
+        for grant in grants:
+            if grant.uid == deployment.tool_uid:
+                raise EvidenceKeyServiceError("supervised tool UID cannot hold vault grants")
+            if grant.uid == deployment.recorder_uid and (
+                grant.tenant != deployment.tenant or grant.role != "recorder"
+            ):
+                raise EvidenceKeyServiceError("supervised recorder has an out-of-scope vault grant")
+        deployments[identity] = deployment
+        recorder_uids.add(deployment.recorder_uid)
+        tool_uids.add(deployment.tool_uid)
+        deployment_ids.add(deployment_id)
+    return deployments
+
+
 @dataclass(frozen=True, slots=True)
 class _Keyring:
     active: str
@@ -294,6 +369,53 @@ class LocalKeyAccess:
     peer_uid: int
     _grants: frozenset[_Grant] = field(repr=False)
     _keyring: _Keyring = field(repr=False)
+    _deployments: dict[tuple[str, int], _Deployment] = field(default_factory=dict, repr=False)
+    _ticket_key: bytes = field(default=b"", repr=False)
+    peer_pid: int = 0
+
+    def supervised_binding(self, *, tenant: object, tool_uid: object, artifact_digest: object) -> dict[str, object]:
+        tenant = _label(tenant)
+        tool_uid = _uid(tool_uid)
+        if type(artifact_digest) is not str or _DIGEST.fullmatch(artifact_digest) is None:
+            raise EvidenceKeyServiceError("invalid supervised deployment")
+        deployment = self._deployments.get((tenant, self.peer_uid))
+        if (
+            deployment is None
+            or deployment.tool_uid != tool_uid
+            or deployment.artifact_digest != artifact_digest
+        ):
+            raise EvidenceKeyServiceError("supervised deployment is not enrolled")
+        self.authorize(
+            tenant=tenant, object_id="scope", category="tool-result", action="incident",
+            role="recorder", purpose=_CAPTURE_PURPOSE,
+        )
+        return {
+            "tenant": tenant,
+            "deployment_id": deployment.deployment_id,
+            "artifact_digest": artifact_digest,
+            "profile": "linux-supervised-zipapp-v1",
+        }
+
+    def supervised_ticket(
+        self, *, tenant: object, tool_uid: object, artifact_digest: object, launch_id: object
+    ) -> str:
+        binding = self.supervised_binding(
+            tenant=tenant, tool_uid=tool_uid, artifact_digest=artifact_digest,
+        )
+        if type(launch_id) is not str or re.fullmatch(r"[0-9a-f]{32}", launch_id) is None:
+            raise EvidenceKeyServiceError("invalid supervised launch")
+        if self.peer_pid <= 0 or len(self._ticket_key) != 32:
+            raise EvidenceKeyServiceError("supervised launch unavailable")
+        frame = {
+            "domain": "mcp-warden/supervised-launch-ticket/v1",
+            "peer_pid": self.peer_pid,
+            "peer_uid": self.peer_uid,
+            "tool_uid": tool_uid,
+            "launch_id": launch_id,
+            **binding,
+        }
+        payload = json.dumps(frame, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        return hmac.new(self._ticket_key, payload, hashlib.sha256).hexdigest()
 
     def authorize(
         self, *, tenant: str, object_id: str, category: str, action: str, role: str, purpose: str
@@ -457,6 +579,7 @@ class LocalKeyService:
         *,
         keyring_path: Path,
         policy_path: Path,
+        deployments_path: Path | None = None,
         dispatch: Callable[[dict[str, object], LocalKeyAccess], dict[str, object]],
     ):
         _linux_only()
@@ -464,8 +587,10 @@ class LocalKeyService:
             raise EvidenceKeyServiceError("evidence daemon requires a dedicated non-root UID")
         self._path = _absolute_path(socket_path)
         self._grants = _load_policy(policy_path)
+        self._deployments = _load_deployments(deployments_path, self._grants)
         self._uids = frozenset(grant.uid for grant in self._grants)
         self._keyring = _load_keyring(keyring_path)
+        self._ticket_key = secrets.token_bytes(32)
         self._dispatch = dispatch
         self._listener: socket.socket | None = None
         self._socket_identity: tuple[int, int] | None = None
@@ -520,7 +645,11 @@ class LocalKeyService:
         connection, _ = self._listener.accept()
         with connection:
             try:
-                uid = _peer_uid(connection)
+                credentials = _CREDENTIALS.unpack(
+                    connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size)
+                )
+                pid, uid, _ = credentials
+                uid = _uid(uid)
                 if uid not in self._uids:
                     return
                 envelope = _receive(connection)
@@ -531,7 +660,9 @@ class LocalKeyService:
                     or type(envelope["request"]) is not dict
                 ):
                     raise EvidenceKeyServiceError("invalid local evidence message")
-                access = LocalKeyAccess(uid, self._grants, self._keyring)
+                access = LocalKeyAccess(
+                    uid, self._grants, self._keyring, self._deployments, self._ticket_key, pid,
+                )
                 result = self._dispatch(envelope["request"], access)
                 _send(connection, {"version": 1, "result": result})
             except Exception:

@@ -90,7 +90,51 @@ mcp-warden evidence verify-summary --incident --artifact incident-summary.json \
 
 The signed report contains the schema version, `reported-withheld` disposition and an opaque identifier stable for that incident. The signature attests that the vault recorded a withholding report from an authorized recorder account. It contains no raw evidence, rule details, local object ID, tenant or timestamp. The opaque identifier permits deduplication and links repeat exports of the same report. The historical report remains available from audit after raw evidence disposition. Use the customer's separate exchange record to establish source, intended audience and freshness.
 
-Containment applies to this relay session. Independent sessions retain their ordinary admission path. The customer owns the recorder account, tool process supervision and prevention of direct access. The child shares the recorder UID and can exercise that UID's grants. Prior effects and processes outside the owned process group are outside this profile. Broader deployment identity verification, persistent quarantine, capability lease revocation and governed bundle recovery remain open.
+Containment applies to this relay session. Independent sessions retain their ordinary admission path. The customer owns the recorder account, tool process supervision and prevention of direct access. In the original containment profile, the child shares the recorder UID and can exercise that UID's grants. Prior effects and processes outside the owned process group are outside this profile. Broader deployment identity verification, persistent quarantine, capability lease revocation and governed bundle recovery remain open.
+
+## Attribute an incident to a supervised deployment
+
+Use `guard --supervised-launch` when two deployments can run the same zipapp and a reviewer needs to identify which launch handled a blocked call. The Linux host provisions a dedicated recorder account and a separate tool account for each deployment. The custodian identifies the recorder using Unix socket peer credentials and looks up its approved tenant, deployment, tool UID and archive digest. The supervisor supplies a fresh launch ID. After the archive passes measurement, the tool executes the sealed bytes under its own Unix identity.
+
+### Enroll the deployment
+
+Pass a private service-owned file to `evidence serve --deployments /etc/warden-evidence/private/deployments.json`. Follow the owner, mode and directory requirements for the existing keyring and policy files. For example, a custodian could enroll one deployment as follows (replace the example digest with the independently approved archive SHA-256):
+
+```json
+{
+  "version": 1,
+  "deployments": [{
+    "tenant": "customer-a",
+    "deployment_id": "inventory-east",
+    "recorder_uid": 23101,
+    "tool_uid": 23201,
+    "artifact_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }]
+}
+```
+
+Give the recorder its ordinary argument/result capture and incident grants for this tenant. Use dedicated tool accounts with zero vault grants. Provision different recorder/tool UIDs for other deployments, including deployments that use the same archive. Keep the custodian, reviewers, supervisor executable, host Python runtime and enrollment files under independent operator control.
+
+### Start the supervisor
+
+A trusted host service manager must establish the real tool UID/GID and the effective and saved recorder UID/GID before starting the guard. The effective group needs access to the vault socket. The supervisor requires an empty supplementary group list, zero inheritable, permitted, effective and ambient capabilities, and Linux `NoNewPrivs` enabled. This example uses numeric IDs under an administrator-controlled service launcher:
+
+```sh
+/usr/bin/setpriv --ruid=23201 --euid=23101 --rgid=23201 --egid=23000 \
+  --clear-groups --inh-caps=-all --ambient-caps=-all --no-new-privs -- \
+  /opt/warden/bin/python -I -m mcp_warden.cli guard \
+  --supervised-launch --contain-incidents --stdio-zipapp-sha256 "$APPROVED_ARCHIVE_SHA256" \
+  --evidence-socket /run/warden-evidence/vault.sock \
+  --evidence-service-uid 23001 --evidence-tenant customer-a -- /srv/mcp/inventory.pyz
+```
+
+Protect the service invocation and all paths that supply executable code. Run only the trusted supervisor with this recorder identity. Reserve the tool UID/GID for its deployment. The tool starts with its real, effective and saved IDs set to its tool identity and no supplementary groups. Its ordinary filesystem and network permissions still apply. The service manager owns process-lifetime containment and cleanup. The shared real UID permits local signals that can interrupt service.
+
+### Verify a report
+
+Use the reviewer audit and export commands above. Confirm that the signed audit event for the exported object has action `supervised-incident`. The encrypted object's `deployment_binding` identifies the tenant, deployment, launch, measured archive and profile. A legacy recorder can submit ordinary incident content, so consumers must check the signed action associated with that object before relying on the binding. The public incident summary keeps its existing fields.
+
+The custodian checks the launch ticket against the enrolled recorder and deployment when it accepts an incident. Each launch ticket can commit one incident. Restarting the custodian invalidates outstanding tickets. Relaunch the guard to establish a fresh session. An authorized reviewer can still export previously committed evidence after restart. This profile supplies attribution for a future quarantine decision. It currently ends only the affected session.
 
 ## Qualification
 
@@ -99,6 +143,13 @@ Run `python -m pytest tests/test_local_evidence_vault.py tests/test_evidence_key
 ```sh
 sudo -n env WARDEN_EVIDENCE_CROSS_UID=1 PYTHONPATH=src \
   /absolute/path/to/venv/bin/python -m pytest tests/test_local_evidence_system.py
+```
+
+To qualify supervised deployment attribution, install the candidate wheel and test dependencies into a virtual environment accessible to the fixture accounts. Run the test on an isolated Linux host with `setpriv` installed. The fixture starts two deployments with the same tenant and archive, then verifies the incident attribution through reviewer export.
+
+```sh
+sudo -n env WARDEN_SUPERVISED_LAUNCH=1 \
+  /absolute/path/to/venv/bin/python -m pytest tests/test_supervised_launch_system.py
 ```
 
 Record customer-specific qualification with the [deployment record](PRIVACY_OPERATOR_TEMPLATE.md).

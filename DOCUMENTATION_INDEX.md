@@ -58,6 +58,7 @@ implementations (Python reference, zero-dependency TypeScript) prove it in CI.
 
 | Artifact | Purpose |
 |---|---|
+| [Supervised Linux deployment](docs/LOCAL_EVIDENCE.md#attribute-an-incident-to-a-supervised-deployment) | Custodian enrollment, separate recorder and tool accounts, and evidence linking a blocked call to its deployment and launch |
 | [Linux stdio zipapp measurement](docs/ARTIFACT_TRUST.md#measure-a-linux-stdio-zipapp-at-launch) | Protected archive pin, fresh launch measurement, process environment and host assumptions |
 | [Deployment observation workflow](docs/ARTIFACT_TRUST.md#offline-deployment-identity-comparison) | Signed observation format, evidence custody, digest formulas, and CLI exit codes |
 | [`src/mcp_warden/bundle_identity.py`](src/mcp_warden/bundle_identity.py) | Strict package and deployment records and signature-gated comparison |

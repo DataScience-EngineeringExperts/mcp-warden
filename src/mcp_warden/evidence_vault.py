@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -13,7 +14,12 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from .evidence_key_service import EvidenceKeyServiceError, decode_payload, encode_payload
+from .evidence_key_service import (
+    EvidenceKeyServiceError,
+    _unique_object,
+    decode_payload,
+    encode_payload,
+)
 from .evidence_summary import signed_incident_summary, signed_summary
 from .evidence_vault_files import (
     CATEGORIES,
@@ -43,6 +49,9 @@ CREATE TABLE audit (
 );
 CREATE INDEX audit_scope ON audit(tenant, category, sequence);
 CREATE INDEX audit_band ON audit(tenant, category, action);
+CREATE INDEX audit_supervised_object ON audit(
+    tenant, category, json_extract(CAST(payload AS TEXT), '$.object_id')
+) WHERE action = 'supervised-incident';
 """
 
 
@@ -84,6 +93,13 @@ def _audit_digest(payload: bytes, signature: bytes) -> str:
     return hashlib.sha256(b"warden.local-evidence.audit.v1\0" + payload + signature).hexdigest()
 
 
+def _supervised_object_id(ticket: str) -> str:
+    """Derive a stable opaque incident ID without retaining the launch ticket."""
+    return hashlib.sha256(
+        b"mcp-warden/supervised-incident-object/v1\0" + bytes.fromhex(ticket)
+    ).hexdigest()[:32]
+
+
 def load_signing_key(path: Path):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -118,6 +134,11 @@ class LocalEvidenceVault:
             self._key = load_signing_key(path)
             self._db = _connect(path / "vault.sqlite")
             try:
+                self._db.execute(
+                    "CREATE INDEX IF NOT EXISTS audit_supervised_object ON audit("
+                    "tenant, category, json_extract(CAST(payload AS TEXT), '$.object_id')"
+                    ") WHERE action = 'supervised-incident'"
+                )
                 self._verify_and_recover()
             except BaseException:
                 self._db.close()
@@ -153,7 +174,7 @@ class LocalEvidenceVault:
                 ):
                     raise EvidenceVaultError("EVD-AUDIT")
                 identity = (tenant, entry["object_id"], category)
-                if action in ("capture", "incident"):
+                if action in ("capture", "incident", "supervised-incident"):
                     if identity in expected:
                         raise EvidenceVaultError("EVD-AUDIT")
                     expected[identity] = (entry["expires"], 0)
@@ -198,6 +219,41 @@ class LocalEvidenceVault:
             if category != "tool-result":
                 raise EvidenceVaultError("EVD-POLICY")
             return self._capture(access, tenant, category, decode_payload(request["content"]), action="incident")
+        supervised_fields = {"action", "tenant", "category", "tool_uid", "artifact_digest", "launch_id"}
+        if action == "supervised-ready" and set(request) == supervised_fields:
+            if category != "tool-result":
+                raise EvidenceVaultError("EVD-POLICY")
+            ticket = access.supervised_ticket(
+                tenant=tenant, tool_uid=request["tool_uid"], artifact_digest=request["artifact_digest"],
+                launch_id=request["launch_id"],
+            )
+            return {"ticket": ticket}
+        if action == "supervised-incident" and set(request) == supervised_fields | {"ticket", "content"}:
+            if category != "tool-result" or type(request["ticket"]) is not str or not re.fullmatch(
+                r"[0-9a-f]{64}", request["ticket"]
+            ):
+                raise EvidenceVaultError("EVD-POLICY")
+            expected_ticket = access.supervised_ticket(
+                tenant=tenant, tool_uid=request["tool_uid"], artifact_digest=request["artifact_digest"],
+                launch_id=request["launch_id"],
+            )
+            if not hmac.compare_digest(request["ticket"], expected_ticket):
+                raise EvidenceVaultError("EVD-POLICY")
+            binding = access.supervised_binding(
+                tenant=tenant, tool_uid=request["tool_uid"], artifact_digest=request["artifact_digest"],
+            )
+            content = decode_payload(request["content"])
+            try:
+                incident = json.loads(content, object_pairs_hook=_unique_object)
+            except (TypeError, ValueError, RecursionError):
+                raise EvidenceVaultError("EVD-POLICY") from None
+            if type(incident) is not dict or set(incident) != {"result", "finding_codes"}:
+                raise EvidenceVaultError("EVD-POLICY")
+            incident["deployment_binding"] = {**binding, "launch_id": request["launch_id"]}
+            return self._capture(
+                access, tenant, category, _json(incident), action="supervised-incident",
+                authorization_action="incident", object_id=_supervised_object_id(request["ticket"]),
+            )
         if action == "ready" and set(request) == {"action", "tenant", "category"}:
             access.authorize(tenant=tenant, object_id=_SCOPE_ID, category=category, action="capture",
                              role="recorder", purpose="evidence-capture")
@@ -237,15 +293,25 @@ class LocalEvidenceVault:
             raise EvidenceVaultError("EVD-CLOCK")
         return timestamp
 
-    def _capture(self, access, tenant, category, content: bytes, *, action: str = "capture") -> dict[str, object]:
-        object_id = secrets.token_hex(16)
+    def _capture(
+        self, access, tenant, category, content: bytes, *, action: str = "capture",
+        authorization_action: str | None = None, object_id: str | None = None,
+    ) -> dict[str, object]:
+        if object_id is None:
+            object_id = secrets.token_hex(16)
         scope = dict(tenant=tenant, object_id=object_id, category=category)
-        now = self._timestamp(access.authorize(**scope, action=action, role="recorder",
+        now = self._timestamp(access.authorize(**scope, action=authorization_action or action, role="recorder",
                                                purpose="evidence-capture"))
         ciphertext = access.encrypt(**scope, plaintext=content)
         expires = now + self.retention_seconds
         self._db.execute("BEGIN IMMEDIATE")
         try:
+            if action == "supervised-incident" and self._db.execute(
+                "SELECT 1 FROM audit WHERE tenant=? AND category=? AND action='supervised-incident' "
+                "AND json_extract(CAST(payload AS TEXT), '$.object_id')=? LIMIT 1",
+                (tenant, category, object_id),
+            ).fetchone() is not None:
+                raise EvidenceVaultError("EVD-POLICY")
             self._db.execute(
                 "INSERT INTO evidence VALUES (?, ?, ?, ?, 0, ?)",
                 (tenant, object_id, category, expires, ciphertext),
@@ -307,7 +373,7 @@ class LocalEvidenceVault:
 
     def _incident_summary(self, tenant: str, category: str, object_id: str) -> dict[str, object]:
         if category != "tool-result" or self._db.execute(
-            "SELECT 1 FROM audit WHERE tenant=? AND category=? AND action='incident' "
+            "SELECT 1 FROM audit WHERE tenant=? AND category=? AND action IN ('incident', 'supervised-incident') "
             "AND json_extract(CAST(payload AS TEXT), '$.object_id')=? LIMIT 1",
             (tenant, category, object_id),
         ).fetchone() is None:
@@ -322,7 +388,7 @@ class LocalEvidenceVault:
                 (tenant, category, action),
             ).fetchone()
         incidents, = self._db.execute(
-            "SELECT count(*) FROM (SELECT 1 FROM audit WHERE tenant=? AND category=? AND action='incident' LIMIT 100)",
+            "SELECT count(*) FROM (SELECT 1 FROM audit WHERE tenant=? AND category=? AND action IN ('incident', 'supervised-incident') LIMIT 100)",
             (tenant, category),
         ).fetchone()
         return signed_summary(self._key, captures=counts["capture"] + incidents,

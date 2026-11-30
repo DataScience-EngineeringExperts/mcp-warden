@@ -122,6 +122,7 @@ class GuardConfig:
     max_inflight: int = 1024
     normalization_image: str | None = None
     stdio_zipapp_sha256: str | None = None
+    supervised_launch: bool = False
 
     def __post_init__(self) -> None:
         self.validate_normalization()
@@ -224,6 +225,9 @@ class GuardState:
     record_withheld: Callable[[dict[str, Any]], None] | None = None
     local_evidence: LocalEvidenceCapture | None = None
     measured_zipapp_digest: str | None = field(default=None, init=False, repr=False)
+    supervised_launch_id: str | None = field(default=None, init=False, repr=False)
+    supervised_ticket: str | None = field(default=None, init=False, repr=False)
+    supervised_tool_uid: int | None = field(default=None, init=False, repr=False)
 
     def remember_request(self, rpc_id: Any, method: str, tool: str = "") -> None:
         """Record an in-flight request id->method (+tool), bounded LRU (§4.4)."""
