@@ -121,6 +121,7 @@ class GuardConfig:
     max_frame_bytes: int = 8 * 1024 * 1024
     max_inflight: int = 1024
     normalization_image: str | None = None
+    stdio_zipapp_sha256: str | None = None
 
     def __post_init__(self) -> None:
         self.validate_normalization()

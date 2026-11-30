@@ -91,6 +91,7 @@ def register(app: typer.Typer, console: Console, err_console: Console) -> None:
         http_token_env: Optional[str] = typer.Option(None, "--http-token-env", help="Environment variable containing the upstream bearer token"),
         http_timeout: float = typer.Option(30.0, "--http-timeout", help="HTTP call deadline in seconds"),
         http_concurrency: int = typer.Option(8, "--http-concurrency", help="Maximum concurrent HTTP calls (1–32)"),
+        stdio_zipapp_sha256: Optional[str] = typer.Option(None, "--stdio-zipapp-sha256", help="Verify a self-contained Linux Python zipapp against an independently approved sha256: digest on every launch."),
         normalizer_image: Optional[str] = typer.Option(None, "--normalizer-image", help="Immutable qualified Linux worker image ID; enables fail-closed universal inspection"),
         lock: Optional[Path] = typer.Option(None, "--lock", help="Arms per-tool precision + tools/list_changed gate"),
         policy_file: Optional[Path] = typer.Option(None, "--policy", help="Arms runtime argument policy (POLICY_MODEL.md)"),
@@ -175,6 +176,9 @@ def register(app: typer.Typer, console: Console, err_console: Console) -> None:
         ),
     ) -> None:
         """Mediate MCP over stdio or a Streamable HTTP upstream."""
+        if stdio_zipapp_sha256 is not None and (url is not None or len(server_cmd or []) != 1):
+            err_console.print("error: ZIPAPP-PROFILE")
+            raise typer.Exit(code=2)
         local_evidence = None
         if contain_incidents or any(option is not None for option in (
             evidence_socket, evidence_service_uid, evidence_tenant,
@@ -257,6 +261,7 @@ def register(app: typer.Typer, console: Console, err_console: Console) -> None:
             raise typer.Exit(code=2) from None
         cfg = GuardConfig(
             normalization_image=normalizer_image,
+            stdio_zipapp_sha256=stdio_zipapp_sha256,
             no_block_ansi=no_block_ansi or no_block_deterministic,
             no_block_secret_echo=no_block_secret_echo or no_block_deterministic,
             no_block_exfil_domain=no_block_exfil_domain or allow_exfil_domain or no_block_deterministic,

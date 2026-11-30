@@ -43,6 +43,7 @@ from .guard_strict import (
     _find_strict_abort,
     _handle_strict_abort,
 )
+from .stdio_zipapp import ZipappError, open_measured_zipapp
 
 logger = logging.getLogger("mcp_warden.guard")
 
@@ -320,13 +321,20 @@ async def run_guard_async(
         posix_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
     try:
-        proc = await anyio.open_process(
-            [command, *args],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
+        process_options = dict(
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if state.local_evidence is None else subprocess.DEVNULL,
             **posix_kwargs,
         )
+        if state.config.stdio_zipapp_sha256 is None:
+            proc = await anyio.open_process([command, *args], **process_options)
+        else:
+            proc = await open_measured_zipapp(
+                command, args, state.config.stdio_zipapp_sha256, **process_options,
+            )
+    except ZipappError as exc:
+        logger.error("guard: %s", exc)
+        return GUARD_FATAL_EXIT
     except FileNotFoundError:
         if state.local_evidence is None:
             logger.error("guard: server command not found: %s", command)
