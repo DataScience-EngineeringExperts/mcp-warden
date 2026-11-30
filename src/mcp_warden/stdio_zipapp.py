@@ -23,6 +23,18 @@ sys.argv = [path]
 zipimport.zipimporter(path)
 runpy.run_path(path, run_name="__main__")
 """
+_SUPERVISED_RUN_ARCHIVE = """import os, runpy, sys, zipimport
+path, expected_uid, expected_gid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+if os.getresuid() != (expected_uid, expected_uid, expected_uid): raise SystemExit(126)
+if os.getresgid() != (expected_gid, expected_gid, expected_gid): raise SystemExit(126)
+if os.getgroups(): raise SystemExit(126)
+status = dict(line.split(':', 1) for line in open('/proc/self/status') if ':' in line)
+if status.get('NoNewPrivs', '').strip() != '1': raise SystemExit(126)
+if any(int(status.get(key, '1').strip(), 16) for key in ('CapInh', 'CapPrm', 'CapEff', 'CapAmb')): raise SystemExit(126)
+sys.argv = [path]
+zipimport.zipimporter(path)
+runpy.run_path(path, run_name='__main__')
+"""
 
 
 class ZipappError(ValueError):
@@ -97,3 +109,61 @@ async def launch_measured_zipapp(command: str, args: list[str], pin: str, **proc
             return process, digest
         except OSError:
             raise ZipappError("ZIPAPP-UNAVAILABLE") from None
+
+
+def supervised_identity() -> tuple[int, int]:
+    """Require a no-capability recorder that can spawn one lower-privilege tool."""
+    if sys.platform != "linux":
+        raise ZipappError("SUPERVISED-PROFILE")
+    try:
+        tool_uid, recorder_uid, saved_uid = os.getresuid()
+        tool_gid, recorder_gid, saved_gid = os.getresgid()
+        status = _linux_status()
+        valid = (
+            recorder_uid == saved_uid and recorder_gid == saved_gid
+            and tool_uid != recorder_uid and tool_gid != recorder_gid
+            and 0 not in {tool_uid, recorder_uid, tool_gid, recorder_gid}
+            and not os.getgroups() and status["NoNewPrivs"].strip() == "1"
+            and not any(int(status[name].strip(), 16) for name in ("CapInh", "CapPrm", "CapEff", "CapAmb"))
+        )
+    except (KeyError, OSError, ValueError):
+        valid = False
+    if not valid:
+        raise ZipappError("SUPERVISED-PROFILE")
+    return tool_uid, tool_gid
+
+
+def _linux_status() -> dict[str, str]:
+    """Read just the kernel identity/capability attestation used for launch."""
+    with open("/proc/self/status") as stream:
+        return dict(line.split(":", 1) for line in stream if ":" in line)
+
+
+async def launch_supervised_zipapp(
+    command: str,
+    args: list[str],
+    pin: str,
+    *,
+    tool_uid: int,
+    tool_gid: int,
+    on_measured,
+    **process_options,
+):
+    """Measure before authorizing, then execute archive code only as the tool UID."""
+    if args:
+        raise ZipappError("SUPERVISED-PROFILE")
+    snapshot, digest = await anyio.to_thread.run_sync(_measured_archive_and_digest, command, pin)
+    with snapshot:
+        ticket = on_measured(digest)
+        fd = snapshot.fileno()
+        try:
+            process = await anyio.open_process(
+                [
+                    sys.executable, "-I", "-S", "-B", "-c", _SUPERVISED_RUN_ARCHIVE,
+                    f"/proc/self/fd/{fd}", str(tool_uid), str(tool_gid),
+                ],
+                pass_fds=(fd,), env={}, cwd="/", user=tool_uid, group=tool_gid, **process_options,
+            )
+            return process, digest, ticket
+        except OSError:
+            raise ZipappError("SUPERVISED-UNAVAILABLE") from None

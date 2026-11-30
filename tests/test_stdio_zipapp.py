@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from mcp_warden import stdio_zipapp
 from mcp_warden.stdio_zipapp import MAX_ARCHIVE_BYTES, ZipappError, measured_archive
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux sealed archive profile")
@@ -135,3 +136,35 @@ def test_declines_plain_script_with_approved_digest(tmp_path):
     pin = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
     with pytest.raises(ZipappError, match="UNAVAILABLE"):
         measured_archive(str(path), pin)
+
+
+@pytest.mark.parametrize(
+    ("uids", "gids", "groups", "status"),
+    [
+        ((1001, 1002, 1001), (2001, 2002, 2002), (), {"NoNewPrivs": "1", "CapInh": "0", "CapPrm": "0", "CapEff": "0", "CapAmb": "0"}),
+        ((1001, 1002, 1002), (2001, 2002, 2001), (), {"NoNewPrivs": "1", "CapInh": "0", "CapPrm": "0", "CapEff": "0", "CapAmb": "0"}),
+        ((1001, 1002, 1002), (2001, 2002, 2002), (2003,), {"NoNewPrivs": "1", "CapInh": "0", "CapPrm": "0", "CapEff": "0", "CapAmb": "0"}),
+        ((1001, 1002, 1002), (2001, 2002, 2002), (), {"NoNewPrivs": "0", "CapInh": "0", "CapPrm": "0", "CapEff": "0", "CapAmb": "0"}),
+        ((1001, 1002, 1002), (2001, 2002, 2002), (), {"NoNewPrivs": "1", "CapInh": "0", "CapPrm": "0", "CapEff": "1", "CapAmb": "0"}),
+    ],
+)
+def test_supervised_identity_refuses_incomplete_or_untrusted_credentials(monkeypatch, uids, gids, groups, status):
+    """Exercise the supervisor boundary without needing privileged CI identities."""
+    monkeypatch.setattr(stdio_zipapp.sys, "platform", "linux")
+    monkeypatch.setattr(stdio_zipapp.os, "getresuid", lambda: uids)
+    monkeypatch.setattr(stdio_zipapp.os, "getresgid", lambda: gids)
+    monkeypatch.setattr(stdio_zipapp.os, "getgroups", lambda: groups)
+    monkeypatch.setattr(stdio_zipapp, "_linux_status", lambda: status)
+    with pytest.raises(ZipappError, match="SUPERVISED-PROFILE"):
+        stdio_zipapp.supervised_identity()
+
+
+def test_supervised_identity_accepts_split_unprivileged_recorder(monkeypatch):
+    monkeypatch.setattr(stdio_zipapp.sys, "platform", "linux")
+    monkeypatch.setattr(stdio_zipapp.os, "getresuid", lambda: (1001, 1002, 1002))
+    monkeypatch.setattr(stdio_zipapp.os, "getresgid", lambda: (2001, 2002, 2002))
+    monkeypatch.setattr(stdio_zipapp.os, "getgroups", lambda: ())
+    monkeypatch.setattr(stdio_zipapp, "_linux_status", lambda: {
+        "NoNewPrivs": "1", "CapInh": "0", "CapPrm": "0", "CapEff": "0", "CapAmb": "0",
+    })
+    assert stdio_zipapp.supervised_identity() == (1001, 2001)

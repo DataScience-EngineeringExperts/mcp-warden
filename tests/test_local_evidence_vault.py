@@ -19,6 +19,7 @@ if sys.platform == "linux":
     from mcp_warden.evidence_key_service import (
         EvidenceKeyServiceError,
         LocalKeyAccess,
+        _Deployment,
         _Grant,
         _Keyring,
         decode_payload,
@@ -37,6 +38,7 @@ class _Access:
             for action, role, purpose in (
                 ("capture", "recorder", "evidence-capture"), ("read", "reviewer", "test-review"),
                 ("incident", "recorder", "evidence-capture"),
+                ("incident-summary", "reviewer", "test-review"),
                 ("audit", "reviewer", "test-review"), ("export", "reviewer", "test-review"),
                 ("hold", "custodian", "test-hold"), ("release", "custodian", "test-hold"),
                 ("delete", "custodian", "test-delete"),
@@ -58,6 +60,24 @@ class _Access:
 
     def decrypt(self, **scope):
         return self.access.decrypt(**scope)
+
+
+class _SupervisedAccess(_Access):
+    def __init__(self):
+        super().__init__()
+        deployment = _Deployment(
+            "fixture", "blue", self.peer_uid, self.peer_uid + 1, "sha256:" + "a" * 64,
+        )
+        self.access = LocalKeyAccess(
+            self.peer_uid, self.access._grants, self.access._keyring,
+            {("fixture", self.peer_uid): deployment}, b"x" * 32, 123,
+        )
+
+    def supervised_ticket(self, **scope):
+        return self.access.supervised_ticket(**scope)
+
+    def supervised_binding(self, **scope):
+        return self.access.supervised_binding(**scope)
 
 
 def _dispatch(vault, access, action, *, category="tool-result", tenant="fixture", **fields):
@@ -106,6 +126,61 @@ def test_scope_retention_hold_and_minimized_audit(store):
         access.clock -= 30
         with pytest.raises(EvidenceKeyServiceError):
             _dispatch(vault, access, "capture", content=encode_payload(content))
+
+
+def test_supervised_incident_enriches_only_service_enrollment(store):
+    access = _SupervisedAccess()
+    artifact_digest = "sha256:" + "a" * 64
+    launch_id = "1" * 32
+    content = {"result": {"content": []}, "finding_codes": ["WRD-RES-FIXTURE"]}
+    with LocalEvidenceVault(store, retention_seconds=10) as vault:
+        ticket = _dispatch(
+            vault, access, "supervised-ready", tool_uid=access.peer_uid + 1,
+            artifact_digest=artifact_digest, launch_id=launch_id,
+        )["ticket"]
+        with pytest.raises(EvidenceKeyServiceError):
+            _dispatch(
+                vault, access, "supervised-incident", tool_uid=access.peer_uid + 1,
+                artifact_digest=artifact_digest, launch_id="2" * 32, ticket=ticket,
+                content=encode_payload(json.dumps(content).encode()),
+            )
+        object.__setattr__(access.access, "_ticket_key", b"y" * 32)
+        with pytest.raises(EvidenceKeyServiceError):
+            _dispatch(
+                vault, access, "supervised-incident", tool_uid=access.peer_uid + 1,
+                artifact_digest=artifact_digest, launch_id=launch_id, ticket=ticket,
+                content=encode_payload(json.dumps(content).encode()),
+            )
+        ticket = _dispatch(
+            vault, access, "supervised-ready", tool_uid=access.peer_uid + 1,
+            artifact_digest=artifact_digest, launch_id=launch_id,
+        )["ticket"]
+        object_id = _dispatch(
+            vault, access, "supervised-incident", tool_uid=access.peer_uid + 1,
+            artifact_digest=artifact_digest, launch_id=launch_id, ticket=ticket,
+            content=encode_payload(json.dumps(content).encode()),
+        )["object_id"]
+        assert object_id != ticket[:32]
+        audit = _dispatch(vault, access, "audit", purpose="test-review", after=0)
+        audit_bytes = json.dumps(audit).encode()
+        assert ticket.encode() not in audit_bytes and launch_id.encode() not in audit_bytes
+        exported = _dispatch(vault, access, "export", purpose="test-review", object_id=object_id)
+        assert json.loads(decode_payload(exported["content"])) == {
+            **content,
+            "deployment_binding": {
+                "tenant": "fixture", "deployment_id": "blue", "artifact_digest": artifact_digest,
+                "profile": "linux-supervised-zipapp-v1", "launch_id": launch_id,
+            },
+        }
+        assert _dispatch(vault, access, "incident-summary", purpose="test-review", object_id=object_id)["summary"]["disposition"] == "reported-withheld"
+        access.clock += 11
+        _dispatch(vault, access, "delete", purpose="test-delete", object_id=object_id)
+        with pytest.raises(EvidenceKeyServiceError):
+            _dispatch(
+                vault, access, "supervised-incident", tool_uid=access.peer_uid + 1,
+                artifact_digest=artifact_digest, launch_id=launch_id, ticket=ticket,
+                content=encode_payload(json.dumps(content).encode()),
+            )
 
 
 @pytest.mark.parametrize("after_db_commit", [False, True])

@@ -21,22 +21,58 @@ class LocalEvidenceCapture:
         self.tenant = tenant
         self.containment = containment
 
-    def preflight(self) -> None:
+    def preflight(self, *, supervised: bool = False) -> None:
         for category in CATEGORIES:
             if self.client.request({"action": "ready", "tenant": self.tenant, "category": category}) != {"ready": True}:
                 raise EvidenceVaultError("EVD-STORAGE")
-        if self.containment and self.client.request({
+        if self.containment and not supervised and self.client.request({
             "action": "incident-ready", "tenant": self.tenant, "category": "tool-result",
         }) != {"ready": True}:
             raise EvidenceVaultError("EVD-STORAGE")
 
     def capture(self, category: str, value: object, *, action: str = "capture") -> None:
+        self._capture({"action": action, "tenant": self.tenant, "category": category}, value)
+
+    def supervised_preflight(self, *, tool_uid: int, artifact_digest: str, launch_id: str) -> str:
+        """Reserve one enrolled supervised launch before archive code starts."""
+        outcome = self.client.request({
+            "action": "supervised-ready",
+            "tenant": self.tenant,
+            "category": "tool-result",
+            "tool_uid": tool_uid,
+            "artifact_digest": artifact_digest,
+            "launch_id": launch_id,
+        })
+        if set(outcome) != {"ticket"} or type(outcome["ticket"]) is not str or not re.fullmatch(
+            r"[0-9a-f]{64}", outcome["ticket"]
+        ):
+            raise EvidenceVaultError("EVD-STORAGE")
+        return outcome["ticket"]
+
+    def capture_supervised_incident(
+        self,
+        value: object,
+        *,
+        tool_uid: int,
+        artifact_digest: str,
+        launch_id: str,
+        ticket: str,
+    ) -> None:
+        self._capture({
+            "action": "supervised-incident",
+            "tenant": self.tenant,
+            "category": "tool-result",
+            "tool_uid": tool_uid,
+            "artifact_digest": artifact_digest,
+            "launch_id": launch_id,
+            "ticket": ticket,
+        }, value)
+
+    def _capture(self, request: dict[str, object], value: object) -> None:
         from .evidence_key_service import encode_payload
 
         data = json.dumps(value, separators=(",", ":"), allow_nan=False).encode("ascii")
-        outcome = self.client.request({
-            "action": action, "tenant": self.tenant, "category": category, "content": encode_payload(data),
-        })
+        outcome = self.client.request({**request, "content": encode_payload(data)})
         if set(outcome) != {"object_id"} or type(outcome["object_id"]) is not str or not re.fullmatch(
             r"[0-9a-f]{32}", outcome["object_id"]
         ):
@@ -103,9 +139,30 @@ def _text_result(value: object) -> bool:
 
 def preserve_contained_result(state, result, block_findings, rpc_id) -> None:
     """Store clean results normally and atomically record exact blocked result evidence."""
+    from .evidence_key_service import EvidenceKeyServiceError
+
     codes = sorted({finding.rule_id for finding in block_findings})
     if codes:
         incident = {"result": result, "finding_codes": codes}
+        if state.config.supervised_launch:
+            if None in (
+                state.measured_zipapp_digest,
+                state.supervised_launch_id,
+                state.supervised_ticket,
+                state.supervised_tool_uid,
+            ):
+                raise evidence_abort(rpc_id)
+            try:
+                state.local_evidence.capture_supervised_incident(
+                    incident,
+                    tool_uid=state.supervised_tool_uid,
+                    artifact_digest=state.measured_zipapp_digest,
+                    launch_id=state.supervised_launch_id,
+                    ticket=state.supervised_ticket,
+                )
+            except (OSError, ValueError, EvidenceKeyServiceError, RecursionError):
+                raise evidence_abort(rpc_id) from None
+            raise evidence_abort(rpc_id)
         if state.measured_zipapp_digest is not None:
             incident["archive_measurement"] = {
                 "profile": "linux-stdio-zipapp-v1", "artifact_digest": state.measured_zipapp_digest,

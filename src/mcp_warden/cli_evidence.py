@@ -39,6 +39,7 @@ def register(app: typer.Typer, err_console) -> None:
         store: Path = typer.Option(...),
         socket: Path = typer.Option(...),
         policy: Path = typer.Option(..., help="Private service-owned exact grant manifest"),
+        deployments: Optional[Path] = typer.Option(None, help="Optional private supervised deployment manifest"),
         keyring: Path = typer.Option(..., help="Private customer-managed service keyring"),
         retention_seconds: int = typer.Option(..., min=1, max=3660 * 86400),
     ) -> None:
@@ -56,7 +57,10 @@ def register(app: typer.Typer, err_console) -> None:
             try:
                 with (
                     LocalEvidenceVault(store, retention_seconds=retention_seconds) as vault,
-                    LocalKeyService(socket, keyring_path=keyring, policy_path=policy, dispatch=vault.dispatch) as service,
+                    LocalKeyService(
+                        socket, keyring_path=keyring, policy_path=policy,
+                        deployments_path=deployments, dispatch=vault.dispatch,
+                    ) as service,
                 ):
                     service.serve_forever()
             finally:
@@ -199,7 +203,7 @@ def _validate_audit(result: dict, *, tenant: str, category: str) -> None:
         if set(receipt) != {"event", "signature"}:
             raise EvidenceVaultError("EVD-AUDIT")
         event = receipt["event"]
-        if set(event) != fields or event["action"] not in (*CUSTODIAN_ACTIONS, "capture", "incident", "read", "export") or (
+        if set(event) != fields or event["action"] not in (*CUSTODIAN_ACTIONS, "capture", "incident", "supervised-incident", "read", "export") or (
             (event["tenant"], event["category"]) != (tenant, category)
         ):
             raise EvidenceVaultError("EVD-AUDIT")

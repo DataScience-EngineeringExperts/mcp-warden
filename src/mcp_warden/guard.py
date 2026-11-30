@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 import subprocess
 import sys
 from typing import Any, Callable
@@ -43,7 +44,12 @@ from .guard_strict import (
     _find_strict_abort,
     _handle_strict_abort,
 )
-from .stdio_zipapp import ZipappError, launch_measured_zipapp
+from .stdio_zipapp import (
+    ZipappError,
+    launch_measured_zipapp,
+    launch_supervised_zipapp,
+    supervised_identity,
+)
 
 logger = logging.getLogger("mcp_warden.guard")
 
@@ -267,6 +273,16 @@ def _signal_child(proc: Process, signum: int) -> None:
         logger.debug("could not signal child %s: %s", pid, exc)
 
 
+def _ordinary_posix_identity() -> bool:
+    """Check that the ordinary guard has a single identity before spawning."""
+    try:
+        if hasattr(os, "getresuid") and hasattr(os, "getresgid"):
+            return len(set(os.getresuid())) == 1 and len(set(os.getresgid())) == 1
+        return os.getuid() == os.geteuid() and os.getgid() == os.getegid()
+    except (AttributeError, OSError):
+        return False
+
+
 async def run_guard_async(
     command: str,
     args: list[str],
@@ -293,6 +309,12 @@ async def run_guard_async(
         if state.record is not None:
             return GUARD_FATAL_EXIT  # universal mode never records uninspected raw input
     contained = state.local_evidence is not None and state.local_evidence.containment
+    if state.config.supervised_launch and not contained:
+        logger.error("guard: SUPERVISED-PROFILE")
+        return GUARD_FATAL_EXIT
+    if os.name == "posix" and not state.config.supervised_launch and not _ordinary_posix_identity():
+        logger.error("guard: SUPERVISED-PROFILE")
+        return GUARD_FATAL_EXIT
     if state.local_evidence is not None:
         from .evidence_key_service import EvidenceKeyServiceError
 
@@ -302,7 +324,7 @@ async def run_guard_async(
         if state.record is not None or state.config.normalization_image is not None:
             return GUARD_FATAL_EXIT
         try:
-            state.local_evidence.preflight()
+            state.local_evidence.preflight(supervised=state.config.supervised_launch)
         except (OSError, ValueError, EvidenceKeyServiceError):
             logger.error("guard: EVD-REFUSED")
             return GUARD_FATAL_EXIT
@@ -327,7 +349,26 @@ async def run_guard_async(
             **posix_kwargs,
         )
         state.measured_zipapp_digest = None
-        if state.config.stdio_zipapp_sha256 is None:
+        state.supervised_launch_id = state.supervised_ticket = state.supervised_tool_uid = None
+        if state.config.supervised_launch:
+            tool_uid, tool_gid = supervised_identity()
+            if state.config.stdio_zipapp_sha256 is None or state.local_evidence is None:
+                raise ZipappError("SUPERVISED-PROFILE")
+            launch_id = secrets.token_hex(16)
+            proc, state.measured_zipapp_digest, state.supervised_ticket = await launch_supervised_zipapp(
+                command,
+                args,
+                state.config.stdio_zipapp_sha256,
+                tool_uid=tool_uid,
+                tool_gid=tool_gid,
+                on_measured=lambda digest: state.local_evidence.supervised_preflight(
+                    tool_uid=tool_uid, artifact_digest=digest, launch_id=launch_id,
+                ),
+                **process_options,
+            )
+            state.supervised_launch_id = launch_id
+            state.supervised_tool_uid = tool_uid
+        elif state.config.stdio_zipapp_sha256 is None:
             proc = await anyio.open_process([command, *args], **process_options)
         else:
             proc, state.measured_zipapp_digest = await launch_measured_zipapp(

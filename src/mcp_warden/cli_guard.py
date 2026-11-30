@@ -92,6 +92,7 @@ def register(app: typer.Typer, console: Console, err_console: Console) -> None:
         http_timeout: float = typer.Option(30.0, "--http-timeout", help="HTTP call deadline in seconds"),
         http_concurrency: int = typer.Option(8, "--http-concurrency", help="Maximum concurrent HTTP calls (1–32)"),
         stdio_zipapp_sha256: Optional[str] = typer.Option(None, "--stdio-zipapp-sha256", help="Verify a self-contained Linux Python zipapp against an independently approved sha256: digest on every launch."),
+        supervised_launch: bool = typer.Option(False, "--supervised-launch", help="Require a separately enrolled recorder and lower-privilege tool identity for a contained Linux zipapp."),
         normalizer_image: Optional[str] = typer.Option(None, "--normalizer-image", help="Immutable qualified Linux worker image ID; enables fail-closed universal inspection"),
         lock: Optional[Path] = typer.Option(None, "--lock", help="Arms per-tool precision + tools/list_changed gate"),
         policy_file: Optional[Path] = typer.Option(None, "--policy", help="Arms runtime argument policy (POLICY_MODEL.md)"),
@@ -151,7 +152,11 @@ def register(app: typer.Typer, console: Console, err_console: Console) -> None:
         ),
         sarif: Optional[Path] = typer.Option(None, "--sarif", help="Write a SARIF report on shutdown"),
         json_out: Optional[Path] = typer.Option(None, "--json", help="Write JSONL findings on shutdown"),
-        evidence_socket: Optional[Path] = typer.Option(None, "--evidence-socket", help="Opt in to local encrypted tool evidence on a custodian Unix socket"),
+        # A split-credential supervised guard has the tool's real UID while the
+        # recorder's effective group can access the socket.  Click's default readable
+        # check uses the real credentials and would reject that intentional
+        # boundary before the recorder can connect.
+        evidence_socket: Optional[Path] = typer.Option(None, "--evidence-socket", readable=False, help="Opt in to local encrypted tool evidence on a custodian Unix socket"),
         evidence_service_uid: Optional[int] = typer.Option(None, "--evidence-service-uid", help="Expected evidence custodian UID"),
         evidence_tenant: Optional[str] = typer.Option(None, "--evidence-tenant", help="Exact tenant in the evidence grant manifest"),
         contain_incidents: bool = typer.Option(False, "--contain-incidents", help="Terminate this Linux stdio session on a covered block and preserve encrypted incident evidence"),
@@ -178,6 +183,9 @@ def register(app: typer.Typer, console: Console, err_console: Console) -> None:
         """Mediate MCP over stdio or a Streamable HTTP upstream."""
         if stdio_zipapp_sha256 is not None and (url is not None or len(server_cmd or []) != 1):
             err_console.print("error: ZIPAPP-PROFILE")
+            raise typer.Exit(code=2)
+        if supervised_launch and (stdio_zipapp_sha256 is None or not contain_incidents or url is not None):
+            err_console.print("error: SUPERVISED-PROFILE")
             raise typer.Exit(code=2)
         local_evidence = None
         if contain_incidents or any(option is not None for option in (
@@ -262,6 +270,7 @@ def register(app: typer.Typer, console: Console, err_console: Console) -> None:
         cfg = GuardConfig(
             normalization_image=normalizer_image,
             stdio_zipapp_sha256=stdio_zipapp_sha256,
+            supervised_launch=supervised_launch,
             no_block_ansi=no_block_ansi or no_block_deterministic,
             no_block_secret_echo=no_block_secret_echo or no_block_deterministic,
             no_block_exfil_domain=no_block_exfil_domain or allow_exfil_domain or no_block_deterministic,

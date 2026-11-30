@@ -299,6 +299,8 @@ class _Session:
 
 async def run_http_guard_async(url, token, state, io, *, timeout, concurrency, transport=None,
                                stop_signals=False):
+    if state.config.supervised_launch:
+        raise TransportFailure("SUPERVISED-PROFILE")
     if state.config.stdio_zipapp_sha256 is not None:
         raise TransportFailure("ZIPAPP-PROFILE")
     endpoint = checked_endpoint(url, token)

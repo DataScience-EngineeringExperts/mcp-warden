@@ -42,6 +42,13 @@ def result(rpc_id, text):
     return rpc(rpc_id=rpc_id, result={"content": [{"type": "text", "text": text}]})
 
 
+def test_http_refuses_supervised_config_before_connecting():
+    """A direct SDK caller cannot bypass the CLI-only supervised profile."""
+    state = GuardState(config=GuardConfig(supervised_launch=True))
+    with pytest.raises(TransportFailure, match="SUPERVISED-PROFILE"):
+        asyncio.run(run_http_guard_async(URL, None, state, None, timeout=30, concurrency=1))
+
+
 async def chunks(*parts):
     for part in parts:
         yield part
