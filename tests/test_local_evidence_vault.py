@@ -248,3 +248,28 @@ async def test_containment_pipe_writes_are_cancellable_without_client_drain():
             assert os.get_blocking(write_fd)
     finally:
         os.close(read_fd)
+
+
+@pytest.mark.parametrize("measured", [True, False])
+def test_incident_uses_session_measurement_and_preserves_legacy_shape(measured):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from mcp_warden.guard_evidence import preserve_contained_result
+    from mcp_warden.guard_loop import GuardConfig, GuardState, StrictInspectionAbort
+
+    recorder = Mock()
+    state = GuardState(GuardConfig(stdio_zipapp_sha256="sha256:" + "0" * 64), local_evidence=recorder)
+    digest = "sha256:" + "1" * 64
+    if measured:
+        state.measured_zipapp_digest = digest
+    result = {"content": [{"type": "text", "text": "fixture"}]}
+    expected = {"result": result, "finding_codes": ["fixture-rule"]}
+    if measured:
+        expected["archive_measurement"] = {"profile": "linux-stdio-zipapp-v1", "artifact_digest": digest}
+    with pytest.raises(StrictInspectionAbort):
+        preserve_contained_result(state, result, [SimpleNamespace(rule_id="fixture-rule")], 3)
+    recorder.capture.assert_called_once_with("tool-result", expected, action="incident")
+    recorder.reset_mock()
+    preserve_contained_result(state, result, [], 4)
+    recorder.capture.assert_called_once_with("tool-result", result, action="capture")

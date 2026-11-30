@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -71,8 +73,8 @@ def _terminate(process):
             process.wait(timeout=5)
 
 
-@pytest.mark.parametrize("containment", [False, True])
-def test_real_cli_and_vault_over_distinct_unix_peers(containment):
+@pytest.mark.parametrize(("containment", "measured"), [(False, False), (True, False), (True, True)])
+def test_real_cli_and_vault_over_distinct_unix_peers(containment, measured):
     with tempfile.TemporaryDirectory(prefix="warden-local-") as directory:
         fixture = Path(directory)
         fixture.chmod(0o755)
@@ -144,11 +146,22 @@ def test_real_cli_and_vault_over_distinct_unix_peers(containment):
                 if containment else ()
             )
 
+            archive = fixture / "tool.pyz"
+
+            def package(version):
+                with zipfile.ZipFile(archive, "w") as bundle:
+                    bundle.writestr("__main__.py", f"import os; os.chdir({str(work)!r})\n" + script.read_text())
+                    bundle.writestr("version.txt", version)
+                return "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()
+
+            pin = package("one") if measured else None
+
             def start_guard(*flags, launch=True):
+                server = ("--stdio-zipapp-sha256", pin, "--", archive) if measured else ("--", sys.executable, script)
                 return _cli(
                     RECORDER, work, "guard", "--quiet", "--evidence-socket", socket,
                     "--evidence-service-uid", DAEMON, "--evidence-tenant", "synthetic",
-                    *options, *flags, "--", sys.executable, script, launch=launch,
+                    *options, *flags, *server, launch=launch,
                 )
 
             if containment:
@@ -209,6 +222,10 @@ def test_real_cli_and_vault_over_distinct_unix_peers(containment):
             assert ARGUMENT.encode() not in raw_backup and RESULT.encode() not in raw_backup
 
             if containment:
+                # Replace the deployed path while the first measured child is still serving.
+                if measured:
+                    next_pin = package("two")
+                    assert next_pin != pin
                 blocked_pid = int((work / "child").read_text())
                 send(3)
                 assert guard.wait(timeout=12) == 3
@@ -253,10 +270,31 @@ def test_real_cli_and_vault_over_distinct_unix_peers(containment):
                             "--verification-key", public_key).returncode == 2
                 incident_export = export / "blocked.json"
                 _ok(act(REVIEWER, "export", "--object-id", incident_id, "--output", incident_export))
-                assert json.loads(incident_export.read_text()) == {
+                expected = {
                     "result": {"content": [{"type": "text", "text": MARKER}]},
                     "finding_codes": ["WRD-RES-INJECT-PHRASE"],
                 }
+
+                if measured:
+                    expected["archive_measurement"] = {"profile": "linux-stdio-zipapp-v1", "artifact_digest": pin}
+                    for public in (report.stdout, audit.stdout, blocked_response, (vault / "vault.sqlite").read_bytes()):
+                        assert pin.encode() not in public
+                assert json.loads(incident_export.read_text()) == expected
+
+                if measured:
+                    refused = start_guard(launch=False)
+                    assert refused.returncode == 2 and b"ZIPAPP-DRIFT" in refused.stderr
+                    pin = next_pin
+                    guard = start_guard()
+                    send(3)
+                    assert guard.wait(timeout=12) == 3
+                    receipts = json.loads(act(REVIEWER, "audit").stdout)["receipts"]
+                    new_id, = (r["event"]["object_id"] for r in receipts
+                               if r["event"]["action"] == "incident" and r["event"]["object_id"] != incident_id)
+                    new_export = export / "second.json"
+                    _ok(act(REVIEWER, "export", "--object-id", new_id, "--output", new_export))
+                    expected["archive_measurement"]["artifact_digest"] = next_pin
+                    assert json.loads(new_export.read_text()) == expected
 
                 guard = start_guard()
                 send(1)

@@ -31,6 +31,11 @@ class ZipappError(ValueError):
 
 def measured_archive(path: str, pin: str) -> BinaryIO:
     """Return an owned, sealed snapshot positioned at zero, or refuse admission."""
+    snapshot, _ = _measured_archive_and_digest(path, pin)
+    return snapshot
+
+
+def _measured_archive_and_digest(path: str, pin: str) -> tuple[BinaryIO, str]:
     if (sys.platform != "linux" or not os.path.isabs(path)
             or not isinstance(pin, str) or not DIGEST_RE.fullmatch(pin)):
         raise ZipappError("ZIPAPP-PROFILE")
@@ -62,24 +67,33 @@ def measured_archive(path: str, pin: str) -> BinaryIO:
                      | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
             fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
             snapshot.seek(0)
-            if "sha256:" + hashlib.file_digest(snapshot, "sha256").hexdigest() != pin:
+            digest = "sha256:" + hashlib.file_digest(snapshot, "sha256").hexdigest()
+            if digest != pin:
                 raise ZipappError("ZIPAPP-DRIFT")
             with zipfile.ZipFile(snapshot) as archive:
                 archive.getinfo("__main__.py")
-            return open(f"/proc/self/fd/{fd}", "rb")
+            return open(f"/proc/self/fd/{fd}", "rb"), digest
     except (AttributeError, OSError, KeyError, zipfile.BadZipFile, UnicodeError, NotImplementedError):
         raise ZipappError("ZIPAPP-UNAVAILABLE") from None
 
 
 async def open_measured_zipapp(command: str, args: list[str], pin: str, **process_options):
+    process, _ = await launch_measured_zipapp(command, args, pin, **process_options)
+    return process
+
+
+async def launch_measured_zipapp(command: str, args: list[str], pin: str, **process_options):
+    """Return the started child and the digest computed from its sealed descriptor."""
     if args:
         raise ZipappError("ZIPAPP-PROFILE")
-    with await anyio.to_thread.run_sync(measured_archive, command, pin) as snapshot:
+    snapshot, digest = await anyio.to_thread.run_sync(_measured_archive_and_digest, command, pin)
+    with snapshot:
         fd = snapshot.fileno()
         try:
-            return await anyio.open_process(
+            process = await anyio.open_process(
                 [sys.executable, "-I", "-S", "-B", "-c", _RUN_ARCHIVE, f"/proc/self/fd/{fd}"],
                 pass_fds=(fd,), env={}, cwd="/", **process_options,
             )
+            return process, digest
         except OSError:
             raise ZipappError("ZIPAPP-UNAVAILABLE") from None

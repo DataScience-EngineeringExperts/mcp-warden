@@ -223,6 +223,7 @@ class GuardState:
     correlation: CorrelationSession = field(init=False, default_factory=CorrelationSession, repr=False)
     record_withheld: Callable[[dict[str, Any]], None] | None = None
     local_evidence: LocalEvidenceCapture | None = None
+    measured_zipapp_digest: str | None = field(default=None, init=False, repr=False)
 
     def remember_request(self, rpc_id: Any, method: str, tool: str = "") -> None:
         """Record an in-flight request id->method (+tool), bounded LRU (§4.4)."""
