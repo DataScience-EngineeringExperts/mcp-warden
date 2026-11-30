@@ -41,6 +41,7 @@ Streamable HTTP; the v0.3 `guard` proxy adds deterministic runtime *result* insp
 
 ### Added
 
+- Reviewers exporting a contained incident from a measured Linux stdio zipapp can see the digest of the archive that handled the call (DSE-721). The signed incident summary keeps its existing fields.
 - Linux stdio guards can verify a self-contained Python zipapp against an independently approved SHA-256 digest and launch the sealed, freshly measured archive with `--stdio-zipapp-sha256` (DSE-722).
 - DSE-722 adds an offline deployment identity format and `identity compare`.
   It compares complete, signed observations against pinned observation roots

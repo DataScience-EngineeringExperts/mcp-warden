@@ -43,7 +43,7 @@ from .guard_strict import (
     _find_strict_abort,
     _handle_strict_abort,
 )
-from .stdio_zipapp import ZipappError, open_measured_zipapp
+from .stdio_zipapp import ZipappError, launch_measured_zipapp
 
 logger = logging.getLogger("mcp_warden.guard")
 
@@ -326,10 +326,11 @@ async def run_guard_async(
             stderr=subprocess.PIPE if state.local_evidence is None else subprocess.DEVNULL,
             **posix_kwargs,
         )
+        state.measured_zipapp_digest = None
         if state.config.stdio_zipapp_sha256 is None:
             proc = await anyio.open_process([command, *args], **process_options)
         else:
-            proc = await open_measured_zipapp(
+            proc, state.measured_zipapp_digest = await launch_measured_zipapp(
                 command, args, state.config.stdio_zipapp_sha256, **process_options,
             )
     except ZipappError as exc:

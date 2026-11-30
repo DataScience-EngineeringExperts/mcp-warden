@@ -105,7 +105,12 @@ def preserve_contained_result(state, result, block_findings, rpc_id) -> None:
     """Store clean results normally and atomically record exact blocked result evidence."""
     codes = sorted({finding.rule_id for finding in block_findings})
     if codes:
-        _capture(state, "tool-result", {"result": result, "finding_codes": codes}, rpc_id, action="incident")
+        incident = {"result": result, "finding_codes": codes}
+        if state.measured_zipapp_digest is not None:
+            incident["archive_measurement"] = {
+                "profile": "linux-stdio-zipapp-v1", "artifact_digest": state.measured_zipapp_digest,
+            }
+        _capture(state, "tool-result", incident, rpc_id, action="incident")
         raise evidence_abort(rpc_id)
     _capture(state, "tool-result", result, rpc_id)
 
