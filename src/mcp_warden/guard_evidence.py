@@ -36,7 +36,7 @@ class LocalEvidenceCapture:
     def supervised_preflight(self, *, tool_uid: int, artifact_digest: str, launch_id: str) -> str:
         """Reserve one enrolled supervised launch before archive code starts."""
         outcome = self.client.request({
-            "action": "supervised-ready",
+            "action": "quarantine-ready",
             "tenant": self.tenant,
             "category": "tool-result",
             "tool_uid": tool_uid,

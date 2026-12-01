@@ -192,7 +192,7 @@ def _validate_audit(result: dict, *, tenant: str, category: str) -> None:
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-    from .evidence_vault import CUSTODIAN_ACTIONS, _json
+    from .evidence_vault import CUSTODIAN_ACTIONS, _json, quarantine_reference
 
     if set(result) != {"verification_key", "receipts"} or type(result["receipts"]) is not list:
         raise EvidenceVaultError("EVD-AUDIT")
@@ -203,7 +203,8 @@ def _validate_audit(result: dict, *, tenant: str, category: str) -> None:
         if set(receipt) != {"event", "signature"}:
             raise EvidenceVaultError("EVD-AUDIT")
         event = receipt["event"]
-        if set(event) != fields or event["action"] not in (*CUSTODIAN_ACTIONS, "capture", "incident", "supervised-incident", "read", "export") or (
+        expected_fields = fields if quarantine_reference(event) is None else fields | {"quarantine_ref"}
+        if set(event) != expected_fields or event["action"] not in (*CUSTODIAN_ACTIONS, "capture", "incident", "supervised-incident", "read", "export") or (
             (event["tenant"], event["category"]) != (tenant, category)
         ):
             raise EvidenceVaultError("EVD-AUDIT")
