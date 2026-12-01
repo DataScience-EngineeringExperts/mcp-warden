@@ -87,6 +87,7 @@ def digest_decision_bytes(payload: bytes, *, domain: DecisionDigestDomain) -> st
 
 
 class ArtifactKindV1(StrEnum):
+    CAPABILITY_BASELINE = "capability-baseline"
     POLICY = "policy"
     RUNTIME = "runtime"
     ADAPTER = "adapter"

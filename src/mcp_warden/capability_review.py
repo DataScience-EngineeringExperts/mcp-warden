@@ -15,6 +15,7 @@ from pydantic import (
     StringConstraints,
     ValidationError,
     field_validator,
+    model_validator,
 )
 
 from mcp_warden.artifact_payload import ArtifactTrustError, bounded_json
@@ -238,3 +239,62 @@ def project_agent_review(evidence: CapabilityReviewEvidenceV1) -> dict:
             public["review_id"] = _review_id(row.evidence_fields())
         rows.append(public)
     return {"schema_version": 1, "rows": sorted(rows, key=canon)}
+
+
+class BaselineContextV1(_ReviewModel):
+    user_digest: _DIGEST
+    agent_digest: _DIGEST
+    device_digest: _DIGEST
+    bundle_identity_digest: _DIGEST
+    policy_digest: _DIGEST
+
+
+class CapabilityBaselineV1(_ReviewModel):
+    schema_version: StrictInt
+    review_id: _DIGEST
+    evidence: CapabilityReviewEvidenceV1
+    context: BaselineContextV1
+    not_before: StrictInt = Field(ge=0, le=2**53 - 1)
+    expires_at: StrictInt = Field(gt=0, le=2**53 - 1)
+
+    @model_validator(mode="after")
+    def _exact_review(self):
+        if self.schema_version != 1 or self.not_before >= self.expires_at:
+            raise ValueError("invalid baseline interval or version")
+        rows = project_human_review(self.evidence)["rows"]
+        if len(rows) != 1:
+            raise ValueError("one capability must be selected")
+        row = rows[0]
+        if row["status"] != "pending-human-review" or row["review_id"] != self.review_id:
+            raise ValueError("ineligible review")
+        binding = self.evidence.declarations[0].binding
+        if binding is None or binding.identity_digest != self.context.bundle_identity_digest:
+            raise ValueError("deployment identity mismatch")
+        return self
+
+
+def _parse_baseline(payload: bytes) -> CapabilityBaselineV1:
+    code = "CAP-BASELINE-MALFORMED"
+    value = bounded_json(payload, cap=MAX_REVIEW_BYTES, code=code)
+    try:
+        return CapabilityBaselineV1.model_validate(value)
+    except ValidationError:
+        pass
+    raise ArtifactTrustError(code)
+
+
+def canonical_capability_baseline(payload: bytes) -> bytes:
+    """Return the exact baseline bytes for an external human approver."""
+    return canon(_parse_baseline(payload).model_dump(mode="json"))
+
+
+def check_baseline_context(payload: bytes, *, evidence: bytes, context: bytes, now: int) -> None:
+    """Compare an already signature-verified snapshot with independently supplied state."""
+    baseline = _parse_baseline(payload)
+    rows = project_human_review(parse_review_evidence(evidence))["rows"]
+    current = bounded_json(context, cap=MAX_REVIEW_BYTES, code="CAP-BASELINE-CONTEXT")
+    if (type(now) is not int or not baseline.not_before <= now < baseline.expires_at
+            or baseline.context.model_dump() != current
+            or not any(row["review_id"] == baseline.review_id and row["status"] == "pending-human-review"
+                       for row in rows)):
+        raise ArtifactTrustError("CAP-BASELINE-CONTEXT")

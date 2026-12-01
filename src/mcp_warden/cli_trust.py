@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import typer
@@ -19,6 +20,7 @@ from mcp_warden.artifact_trust import (
 from mcp_warden.capability_review import (
     MAX_REVIEW_BYTES,
     ReviewAudienceV1,
+    check_baseline_context,
     parse_review_evidence,
     project_agent_review,
     project_human_review,
@@ -153,20 +155,32 @@ def register(app, console, err_console) -> None:
         signature: Path = typer.Option(
             ..., "--signature", help="Detached raw 64-byte Ed25519 signature."
         ),
+        current_evidence: Path | None = typer.Option(None, "--current-evidence", help="Current capability review evidence for a baseline check."),
+        current_context: Path | None = typer.Option(None, "--current-context", help="Current trusted subject, bundle and policy bindings."),
     ) -> None:
-        """Verify a signature only; activation, freshness and action authorization are separate."""
+        """Verify the detached signature. Supply both current inputs to also check baseline scope and time."""
         try:
             verifier = Ed25519ArtifactVerifierV1(
                 parse_roots(_read(roots, MAX_ROOTS_BYTES)), expected_roots_digest=roots_pin
             )
+            payload = _read(artifact, MAX_ARTIFACT_BYTES)
             if not verifier.verify(
                 artifact_kind=kind,
                 algorithm=VerificationAlgorithmV1.EXTERNAL_V1,
                 signer_identity=signer,
-                payload=_read(artifact, MAX_ARTIFACT_BYTES),
+                payload=payload,
                 signature=_read(signature, 64),
             ):
                 raise ArtifactTrustError("TRUST-SIGNATURE-INVALID")
+            if current_evidence is not None or current_context is not None:
+                if kind is not ArtifactKindV1.CAPABILITY_BASELINE or current_evidence is None or current_context is None:
+                    raise ArtifactTrustError("CAP-BASELINE-CONTEXT")
+                check_baseline_context(
+                    payload, evidence=_read(current_evidence, MAX_REVIEW_BYTES),
+                    context=_read(current_context, MAX_REVIEW_BYTES), now=int(time.time()),
+                )
+                emit({"status": "baseline-matches-current-context", "artifact_kind": kind.value})
+                return
             emit(
                 {
                     "status": "signature-verified",

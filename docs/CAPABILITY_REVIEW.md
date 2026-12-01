@@ -98,6 +98,36 @@ fields and are stable across input ordering.
 
 The agent view has only status and reason codes on ineligible rows. Pending
 rows also include the capability class and opaque review ID. Every result is a
-review projection and grants no authority. Approver enrollment, signed
-baselines, revocation, policy changes and activation belong to the subsequent
-approval and enforcement workflow.
+review projection and grants no authority.
+
+## Sign and check one capability baseline
+
+An operator can prepare one eligible capability for an external human approver. Use the human review output to choose the exact `review_id`. The baseline draft is a JSON object containing these fields.
+
+| Field | Value |
+| --- | --- |
+| `schema_version` | Integer `1` |
+| `review_id` | Exact ID selected from the human review |
+| `evidence` | A version 1 evidence object with the declarations and observations for the selected row, in the input format above |
+| `context` | An object with `user_digest`, `agent_digest`, `device_digest`, `bundle_identity_digest` and `policy_digest` |
+| `not_before`, `expires_at` | Unix timestamps in seconds. The start is inclusive and the end is exclusive. |
+
+The scoped evidence binds the operation, purpose, data scope and environment. For this baseline profile, use the measured deployment identity as the row's `identity_digest` and the context's `bundle_identity_digest`. Record the digest of the exact policy version. Enroll the approver's public key for the explicit `capability-baseline` artifact kind in a root configuration whose digest the verifier obtains independently.
+
+```sh
+mcp-warden trust prepare capability-baseline draft.json \
+  --signer "$APPROVER_ID" --canonical-out baseline.json --signing-out baseline.frame
+```
+
+The approver reviews the operation, scope, expiry and evidence on an operator-controlled channel and signs the exact bytes in `baseline.frame` with their external Ed25519 signer. Keep the resulting raw 64-byte signature as `baseline.sig`. The signing key stays with the approver.
+
+```sh
+mcp-warden trust verify capability-baseline baseline.json \
+  --roots roots.json --roots-digest "$TRUSTED_ROOTS_PIN" --signer "$APPROVER_ID" \
+  --signature baseline.sig --current-evidence current-evidence.json \
+  --current-context current-context.json
+```
+
+Supply the complete current declaration and observation evidence, including other operations, and the five context digests independently obtained from the trusted host. Use a host with a trusted clock. The verifier checks the signer role, signature, current review row, subject, bundle, policy and validity interval. It returns `baseline-matches-current-context` on success. Drift, expiry or removal of the signer role from the current pinned roots requires a new review or enrollment decision. The signed snapshot alone can be verified for historical purposes by omitting both current inputs. That command reports `signature-verified`.
+
+Baseline verification is offline. Runtime lease issuance, per-baseline revocation and quarantine recovery require their own enforcement points.
