@@ -73,3 +73,34 @@ def test_supervised_preflight_skips_legacy_incident_probe():
     capture.containment = True
     capture.preflight(supervised=True)
     assert {request["action"] for request in capture.client.requests} == {"ready"}
+
+
+def test_active_handoff_rechecks_original_enrollment_and_daemon_ticket():
+    from unittest.mock import Mock
+
+    from mcp_warden.guard_evidence import authorize_supervised_handoff
+    from mcp_warden.guard_loop import GuardConfig, GuardState, StrictInspectionAbort
+
+    capture = Mock(spec=LocalEvidenceCapture)
+    state = GuardState(config=GuardConfig(supervised_launch=True), local_evidence=capture)
+    with pytest.raises(StrictInspectionAbort):
+        authorize_supervised_handoff(state)
+    capture.supervised_preflight.assert_not_called()
+
+    state.supervised_ticket = "1" * 64
+    state.supervised_tool_uid = 1234
+    state.supervised_launch_id = "a" * 32
+    state.measured_zipapp_digest = "sha256:" + "b" * 64
+    capture.supervised_preflight.return_value = state.supervised_ticket
+    authorize_supervised_handoff(state)
+    capture.supervised_preflight.assert_called_once_with(
+        tool_uid=1234, launch_id=state.supervised_launch_id, artifact_digest=state.measured_zipapp_digest,
+    )
+    capture.supervised_preflight.return_value = "2" * 64
+    with pytest.raises(StrictInspectionAbort):
+        authorize_supervised_handoff(state)
+    assert state.supervised_ticket == "1" * 64
+
+    capture.supervised_preflight.side_effect = OSError("custodian unavailable")
+    with pytest.raises(StrictInspectionAbort):
+        authorize_supervised_handoff(state)
