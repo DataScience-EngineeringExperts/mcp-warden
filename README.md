@@ -45,7 +45,7 @@ Final PEP authorization, call consumption and live bypass protection remain sepa
 
 The offline [capability review command](docs/CAPABILITY_REVIEW.md) shows declared
 and observed capability evidence one operation at a time. Matching evidence can
-make a capability pending human review. Review output grants no authority.
+make a capability pending human review. Operators can prepare one selected row for external signature and verify the resulting baseline against current evidence and policy.
 
 > ⚠️ **Install `mcp-warden-cli`, not `mcp-warden`.** The PyPI name `mcp-warden` is
 > an **unrelated package by a different author** — it is not this project. The

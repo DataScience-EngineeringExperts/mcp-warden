@@ -76,6 +76,10 @@ def canonical_artifact_payload(kind: ArtifactKindV1, payload: bytes) -> bytes:
     """Validate a review draft using the existing model; return exact canonical bytes."""
     if type(kind) is not ArtifactKindV1:
         raise ArtifactTrustError("TRUST-ARTIFACT-MALFORMED") from None
+    if kind is ArtifactKindV1.CAPABILITY_BASELINE:
+        from mcp_warden.capability_review import canonical_capability_baseline
+
+        return canonical_capability_baseline(payload)
     if kind is ArtifactKindV1.DEPLOYMENT_OBSERVATION:
         try:
             return canonical_deployment_identity_bytes(parse_deployment_identity(payload))
