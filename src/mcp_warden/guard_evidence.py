@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import re
 from pathlib import Path
@@ -34,9 +35,9 @@ class LocalEvidenceCapture:
         self._capture({"action": action, "tenant": self.tenant, "category": category}, value)
 
     def supervised_preflight(self, *, tool_uid: int, artifact_digest: str, launch_id: str) -> str:
-        """Reserve one enrolled supervised launch before archive code starts."""
+        """Obtain the current ticket for this exact launch from the custodian."""
         outcome = self.client.request({
-            "action": "supervised-ready",
+            "action": "quarantine-ready",
             "tenant": self.tenant,
             "category": "tool-result",
             "tool_uid": tool_uid,
@@ -83,6 +84,27 @@ def evidence_abort(rpc_id=None):
     from .guard_loop import StrictInspectionAbort
 
     return StrictInspectionAbort(site="local-evidence", tool="?", exc_type="EvidenceUnavailable", rpc_id=rpc_id)
+
+
+def authorize_supervised_handoff(state) -> None:
+    """Recheck the original launch ticket before releasing a frame to either peer."""
+    if not state.config.supervised_launch:
+        return
+    from .evidence_key_service import EvidenceKeyServiceError
+
+    if (state.local_evidence is None or state.supervised_ticket is None
+            or state.supervised_tool_uid is None or state.supervised_launch_id is None
+            or state.measured_zipapp_digest is None):
+        raise evidence_abort()
+    try:
+        current = state.local_evidence.supervised_preflight(
+            tool_uid=state.supervised_tool_uid, artifact_digest=state.measured_zipapp_digest,
+            launch_id=state.supervised_launch_id,
+        )
+    except (EvidenceKeyServiceError, ValueError, OSError):
+        raise evidence_abort() from None
+    if not hmac.compare_digest(current, state.supervised_ticket):
+        raise evidence_abort()
 
 
 def capture_request(state, frame) -> None:

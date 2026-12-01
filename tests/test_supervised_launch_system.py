@@ -130,13 +130,23 @@ def _act(uid, fixture, socket, tenant, command, *args, purpose="incident-review"
 
 
 def _make_archive(path):
-    worker = """import json, os, sys
+    worker = "from pathlib import Path\ncontrol = Path(" + repr(str(path.parent / "sync")) + ")\n"
+    worker += """import json, os, sys, time
 def status():
     values = dict(line.split(":", 1) for line in open("/proc/self/status"))
     return {"uids": os.getresuid(), "gids": os.getresgid(), "groups": os.getgroups(),
             "nonewprivs": values["NoNewPrivs"].strip(), "capeff": values["CapEff"].strip()}
 for line in sys.stdin:
     request = json.loads(line)
+    if request["id"] == 3:
+        (control / "inflight").touch()
+        deadline = time.monotonic() + 30
+        while not (control / "release").exists():
+            if time.monotonic() >= deadline:
+                sys.exit(1)
+            time.sleep(0.02)
+    if request["id"] == 4:
+        (control / "unexpected-request").touch()
     text = """ + repr(MARKER) + """ if request["id"] == 2 else json.dumps(status(), separators=(",", ":"))
     response = {"jsonrpc": "2.0", "id": request["id"], "result": {"content": [{"type": "text", "text": text}]}}
     print(json.dumps(response), flush=True)
@@ -206,34 +216,9 @@ def test_supervised_launch_binds_identical_archive_to_separate_deployments():
             phrases = fixture / "phrases.txt"
             phrases.write_text(MARKER + "\n")
             phrases.chmod(0o644)
-            wrong_enrollment = _supervised_guard(
-                BLUE_RECORDER,
-                GREEN_TOOL,
-                fixture,
-                "guard",
-                "--quiet",
-                "--supervised-launch",
-                "--contain-incidents",
-                "--stdio-zipapp-sha256",
-                digest,
-                "--evidence-socket",
-                socket,
-                "--evidence-service-uid",
-                DAEMON,
-                "--evidence-tenant",
-                "synthetic",
-                "--inject-phrases",
-                phrases,
-                "--block-inject-phrase-only",
-                phrases,
-                "--",
-                archive,
-            )
-            wrong_output, wrong_error = wrong_enrollment.communicate(timeout=15)
-            assert wrong_enrollment.returncode == 2
-            assert not wrong_output and b"EVD-CHILD" in wrong_error
-            for deployment, recorder, tool in (("blue", BLUE_RECORDER, BLUE_TOOL), ("green", GREEN_RECORDER, GREEN_TOOL)):
-                guard = _supervised_guard(
+
+            def launch(recorder, tool):
+                return _supervised_guard(
                     recorder,
                     tool,
                     fixture,
@@ -256,6 +241,19 @@ def test_supervised_launch_binds_identical_archive_to_separate_deployments():
                     "--",
                     archive,
                 )
+
+            wrong_enrollment = launch(BLUE_RECORDER, GREEN_TOOL)
+            wrong_output, wrong_error = wrong_enrollment.communicate(timeout=15)
+            assert wrong_enrollment.returncode == 2
+            assert not wrong_output and b"EVD-CHILD" in wrong_error
+            control = archive.parent / "sync"
+            control.mkdir(mode=0o700)
+            os.chown(control, BLUE_TOOL, BLUE_TOOL)
+            same_deployment = ("blue", BLUE_RECORDER, BLUE_TOOL)
+            for deployment, recorder, tool in (
+                same_deployment, ("green", GREEN_RECORDER, GREEN_TOOL), same_deployment, same_deployment,
+            ):
+                guard = launch(recorder, tool)
                 guards.append((deployment, recorder, tool, guard))
             for _, _, tool, guard in guards:
                 _request(guard, 1)
@@ -264,12 +262,26 @@ def test_supervised_launch_binds_identical_archive_to_separate_deployments():
                 assert raw, (guard.poll(), guard.stderr.read().decode())
                 child = json.loads(json.loads(raw)["result"]["content"][0]["text"])
                 assert child == {"uids": [tool, tool, tool], "gids": [tool, tool, tool], "groups": [], "nonewprivs": "1", "capeff": "0000000000000000"}
-            blue, green = guards
+            blue, green, idle_blue, inflight_blue = guards
+            _request(inflight_blue[3], 3)
+            _wait((control / "inflight").exists)
             _request(blue[3], 2)
             assert blue[3].wait(timeout=15) == 3
             response = blue[3].stdout.read()
             assert MARKER.encode() not in response
             assert blue[3].stderr.read() == b'{"event":"protected_session_terminated"}\n'
+
+            # Both were admitted before Blue's quarantine committed.
+            _request(idle_blue[3], 4)
+            (control / "release").touch()
+            for peer in (idle_blue[3], inflight_blue[3]):
+                assert peer.wait(timeout=15) == 3
+                assert b'"result"' not in peer.stdout.read()
+                assert peer.stderr.read() == b'{"event":"protected_session_terminated"}\n'
+            assert not (control / "unexpected-request").exists()
+            _request(green[3], 5)
+            assert select.select([green[3].stdout], [], [], 15)[0]
+            assert "result" in json.loads(green[3].stdout.readline())
 
             # A launch ticket belongs to the daemon instance that issued it.  A
             # still-running guard must contain and withhold after daemon restart,
@@ -278,35 +290,19 @@ def test_supervised_launch_binds_identical_archive_to_separate_deployments():
             service = serve()
             _wait(lambda: socket.exists() or service.poll() is not None)
             assert service.poll() is None
-            _request(green[3], 2)
+            _request(green[3], 5)
             assert green[3].wait(timeout=15) == 3
             response = green[3].stdout.read()
-            assert MARKER.encode() not in response
+            assert b'"result"' not in response
             assert green[3].stderr.read() == b'{"event":"protected_session_terminated"}\n'
 
-            fresh_green = _supervised_guard(
-                GREEN_RECORDER,
-                GREEN_TOOL,
-                fixture,
-                "guard",
-                "--quiet",
-                "--supervised-launch",
-                "--contain-incidents",
-                "--stdio-zipapp-sha256",
-                digest,
-                "--evidence-socket",
-                socket,
-                "--evidence-service-uid",
-                DAEMON,
-                "--evidence-tenant",
-                "synthetic",
-                "--inject-phrases",
-                phrases,
-                "--block-inject-phrase-only",
-                phrases,
-                "--",
-                archive,
-            )
+            quarantined = launch(BLUE_RECORDER, BLUE_TOOL)
+            denied_output, denied_error = quarantined.communicate(timeout=15)
+            assert quarantined.returncode == 2 and not denied_output
+            assert b"EVD-CHILD" in denied_error
+            assert digest.encode() not in denied_error and b"blue-fixture" not in denied_error
+
+            fresh_green = launch(GREEN_RECORDER, GREEN_TOOL)
             guards.append(("green", GREEN_RECORDER, GREEN_TOOL, fresh_green))
             _request(fresh_green, 2)
             assert fresh_green.wait(timeout=15) == 3
@@ -343,7 +339,7 @@ def test_supervised_launch_binds_identical_archive_to_separate_deployments():
             assert exports_by_deployment["blue"]["deployment_binding"]["launch_id"] != exports_by_deployment["green"]["deployment_binding"]["launch_id"]
             with zipfile.ZipFile(archive, "a") as changed:
                 changed.writestr("changed.txt", "drift")
-            stale = _supervised_guard(BLUE_RECORDER, BLUE_TOOL, fixture, "guard", "--quiet", "--supervised-launch", "--contain-incidents", "--stdio-zipapp-sha256", digest, "--evidence-socket", socket, "--evidence-service-uid", DAEMON, "--evidence-tenant", "synthetic", "--inject-phrases", phrases, "--block-inject-phrase-only", phrases, "--", archive)
+            stale = launch(BLUE_RECORDER, BLUE_TOOL)
             _, stale_error = stale.communicate(timeout=15)
             assert stale.returncode == 2 and b"ZIPAPP-DRIFT" in stale_error
         finally:

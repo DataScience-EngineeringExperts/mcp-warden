@@ -100,6 +100,22 @@ def _supervised_object_id(ticket: str) -> str:
     ).hexdigest()[:32]
 
 
+def quarantine_reference(event: dict) -> str | None:
+    """Read the deployment reference only from a supported, signed event shape."""
+    if type(event) is not dict:
+        raise EvidenceVaultError("EVD-AUDIT")
+    version = event.get("schema_version")
+    if type(version) is int:
+        if version == 1 and "quarantine_ref" not in event:
+            return None
+        ref = event.get("quarantine_ref")
+        if (version == 2 and event.get("action") == "supervised-incident"
+                and event.get("category") == "tool-result" and type(ref) is str
+                and re.fullmatch(r"[0-9a-f]{64}", ref)):
+            return ref
+    raise EvidenceVaultError("EVD-AUDIT")
+
+
 def load_signing_key(path: Path):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -159,6 +175,7 @@ class LocalEvidenceVault:
 
         previous = None
         head = INITIAL_HEAD
+        quarantined: set[str] = set()
         expected: dict[tuple[str, str, str], tuple[int, int]] = {}
         verify_key = self._key.public_key()
         try:
@@ -173,6 +190,9 @@ class LocalEvidenceVault:
                     or entry["time"] < head[2] or entry["action"] != action
                 ):
                     raise EvidenceVaultError("EVD-AUDIT")
+                ref = quarantine_reference(entry)
+                if ref is not None:
+                    quarantined.add(ref)
                 identity = (tenant, entry["object_id"], category)
                 if action in ("capture", "incident", "supervised-incident"):
                     if identity in expected:
@@ -195,6 +215,13 @@ class LocalEvidenceVault:
             raise EvidenceVaultError("EVD-AUDIT")
         reconcile_floor(self.path / "floor", head, previous)
         self._head = head
+        self._quarantined = quarantined
+
+    def _deployment_reference(self, binding: dict) -> str:
+        # Stable under recorder, tool or archive rotation within this deployment.
+        scope = _json({"tenant": binding["tenant"], "deployment_id": binding["deployment_id"]})
+        signature = self._key.sign(b"mcp-warden/deployment-quarantine/v1\0" + scope)
+        return hashlib.sha256(signature).hexdigest()
 
     def dispatch(self, request: dict[str, object], access) -> dict[str, object]:
         try:
@@ -220,8 +247,13 @@ class LocalEvidenceVault:
                 raise EvidenceVaultError("EVD-POLICY")
             return self._capture(access, tenant, category, decode_payload(request["content"]), action="incident")
         supervised_fields = {"action", "tenant", "category", "tool_uid", "artifact_digest", "launch_id"}
-        if action == "supervised-ready" and set(request) == supervised_fields:
+        if action in ("supervised-ready", "quarantine-ready") and set(request) == supervised_fields:
             if category != "tool-result":
+                raise EvidenceVaultError("EVD-POLICY")
+            binding = access.supervised_binding(
+                tenant=tenant, tool_uid=request["tool_uid"], artifact_digest=request["artifact_digest"],
+            )
+            if self._deployment_reference(binding) in self._quarantined:
                 raise EvidenceVaultError("EVD-POLICY")
             ticket = access.supervised_ticket(
                 tenant=tenant, tool_uid=request["tool_uid"], artifact_digest=request["artifact_digest"],
@@ -253,6 +285,7 @@ class LocalEvidenceVault:
             return self._capture(
                 access, tenant, category, _json(incident), action="supervised-incident",
                 authorization_action="incident", object_id=_supervised_object_id(request["ticket"]),
+                quarantine_ref=self._deployment_reference(binding),
             )
         if action == "ready" and set(request) == {"action", "tenant", "category"}:
             access.authorize(tenant=tenant, object_id=_SCOPE_ID, category=category, action="capture",
@@ -296,6 +329,7 @@ class LocalEvidenceVault:
     def _capture(
         self, access, tenant, category, content: bytes, *, action: str = "capture",
         authorization_action: str | None = None, object_id: str | None = None,
+        quarantine_ref: str | None = None,
     ) -> dict[str, object]:
         if object_id is None:
             object_id = secrets.token_hex(16)
@@ -316,7 +350,7 @@ class LocalEvidenceVault:
                 "INSERT INTO evidence VALUES (?, ?, ?, ?, 0, ?)",
                 (tenant, object_id, category, expires, ciphertext),
             )
-            self._commit(access.peer_uid, scope, action, now, expires=expires)
+            self._commit(access.peer_uid, scope, action, now, expires=expires, quarantine_ref=quarantine_ref)
         finally:
             if self._db.in_transaction:
                 self._db.rollback()
@@ -394,14 +428,20 @@ class LocalEvidenceVault:
         return signed_summary(self._key, captures=counts["capture"] + incidents,
                               reviews=counts["read"] + counts["export"], deletions=counts["delete"])
 
-    def _commit(self, uid: int, scope: dict, action: str, now: int, *, expires: int | None = None) -> None:
+    def _commit(
+        self, uid: int, scope: dict, action: str, now: int, *, expires: int | None = None,
+        quarantine_ref: str | None = None,
+    ) -> None:
         seq = self._head[0] + 1
-        payload = _json({
+        event = {
             "schema_version": 1, "sequence": seq, "previous": self._head[1],
             "tenant": scope["tenant"], "category": scope["category"], "object_id": scope["object_id"],
             "action": action, "time": now, "expires": expires, "uid": uid,
             "role": scope.get("role", "recorder"), "purpose": scope.get("purpose", "evidence-capture"),
-        })
+        }
+        if quarantine_ref is not None:
+            event.update(schema_version=2, quarantine_ref=quarantine_ref)
+        payload = _json(event)
         signature = self._key.sign(payload)
         self._db.execute(
             "INSERT INTO audit VALUES (?, ?, ?, ?, ?, ?)",
@@ -409,6 +449,8 @@ class LocalEvidenceVault:
         )
         head = (seq, _audit_digest(payload, signature), now)
         try:
+            if quarantine_ref is not None:
+                self._quarantined.add(quarantine_ref)
             write_floor(self.path / "floor", self._head, head)
             self._db.commit()
             write_floor(self.path / "floor", head)

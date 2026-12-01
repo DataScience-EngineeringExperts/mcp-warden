@@ -41,6 +41,8 @@ Streamable HTTP; the v0.3 `guard` proxy adds deterministic runtime *result* insp
 
 ### Added
 
+- Active supervised Linux guards now recheck deployment quarantine before forwarding each request and response (DSE-721).
+- A committed supervised incident now denies subsequent launches of that deployment, including after vault restart and raw evidence deletion (DSE-721).
 - Added an opt-in Linux stdio supervisor that attributes an incident to a custodian-enrolled deployment and a specific measured launch (DSE-721, DSE-722).
 - Reviewers exporting a contained incident from a measured Linux stdio zipapp can see the digest of the archive that handled the call (DSE-721). The signed incident summary keeps its existing fields.
 - Linux stdio guards can verify a self-contained Python zipapp against an independently approved SHA-256 digest and launch the sealed, freshly measured archive with `--stdio-zipapp-sha256` (DSE-722).
