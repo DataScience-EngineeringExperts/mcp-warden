@@ -28,7 +28,7 @@ from .framing import (
     FrameReader,
     declared_over_cap_value,
 )
-from .guard_evidence import LocalEvidenceCapture, evidence_abort
+from .guard_evidence import LocalEvidenceCapture, authorize_supervised_handoff, evidence_abort
 from .guard_io import wrap_recv, wrap_send
 from .guard_lifecycle import (
     exit_code_for_child,
@@ -103,6 +103,8 @@ async def _pump_client_to_server(
                 out = frame.raw
             else:
                 out = handle_c2s(state, frame, reader.mode or MODE_NEWLINE)
+            if out or state.pending_client_error is not None:
+                authorize_supervised_handoff(state)
             if state.pending_client_error is not None:
                 # A request was withheld; send the synthesized error back to client.
                 await client_stdout.send(state.pending_client_error)
@@ -166,6 +168,7 @@ async def _pump_server_to_client(
                 out = handle_s2c(state, frame, reader.mode or MODE_NEWLINE)
             if out:
                 try:
+                    authorize_supervised_handoff(state)
                     await client_stdout.send(out)
                 except anyio.BrokenResourceError:
                     chan.client_pipe_broken = True
